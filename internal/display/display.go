@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/snonux/loadbars/internal/config"
-	"github.com/snonux/loadbars/internal/constants"
-	"github.com/snonux/loadbars/internal/stats"
-	"github.com/snonux/loadbars/internal/version"
+	"git.buetow.org/loadbars/internal/config"
+	"git.buetow.org/loadbars/internal/constants"
+	"git.buetow.org/loadbars/internal/stats"
+	"git.buetow.org/loadbars/internal/version"
 	"github.com/veandco/go-sdl2/sdl"
 )
 

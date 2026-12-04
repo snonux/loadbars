@@ -3,8 +3,8 @@ package app
 import (
 	"testing"
 
-	"github.com/snonux/loadbars/internal/collector"
-	"github.com/snonux/loadbars/internal/stats"
+	"git.buetow.org/loadbars/internal/collector"
+	"git.buetow.org/loadbars/internal/stats"
 )
 
 func TestSetDisk(t *testing.T) {

@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/snonux/loadbars/internal/collector"
-	"github.com/snonux/loadbars/internal/config"
-	"github.com/snonux/loadbars/internal/display"
+	"git.buetow.org/loadbars/internal/collector"
+	"git.buetow.org/loadbars/internal/config"
+	"git.buetow.org/loadbars/internal/display"
 )
 
 // Run starts the loadbars application: collectors and display.

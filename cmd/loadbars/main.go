@@ -8,10 +8,10 @@ import (
 	"os"
 	"strings"
 
-	"github.com/snonux/loadbars/internal/app"
-	"github.com/snonux/loadbars/internal/config"
-	"github.com/snonux/loadbars/internal/constants"
-	"github.com/snonux/loadbars/internal/version"
+	"git.buetow.org/loadbars/internal/app"
+	"git.buetow.org/loadbars/internal/config"
+	"git.buetow.org/loadbars/internal/constants"
+	"git.buetow.org/loadbars/internal/version"
 )
 
 // cliOptions holds the command-line switches that are not part of config.Config.

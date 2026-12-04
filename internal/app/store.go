@@ -3,8 +3,8 @@ package app
 import (
 	"sync"
 
-	"github.com/snonux/loadbars/internal/collector"
-	"github.com/snonux/loadbars/internal/stats"
+	"git.buetow.org/loadbars/internal/collector"
+	"git.buetow.org/loadbars/internal/stats"
 )
 
 // Store holds current stats from all hosts and implements collector.StatsStore.

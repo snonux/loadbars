@@ -1,8 +1,8 @@
 package display
 
 import (
-	"github.com/snonux/loadbars/internal/constants"
-	"github.com/snonux/loadbars/internal/stats"
+	"git.buetow.org/loadbars/internal/constants"
+	"git.buetow.org/loadbars/internal/stats"
 	"github.com/veandco/go-sdl2/sdl"
 )
 

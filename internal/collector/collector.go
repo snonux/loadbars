@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/snonux/loadbars/internal/config"
+	"git.buetow.org/loadbars/internal/config"
 )
 
 // StatsStore is the interface for receiving parsed stats (implemented by app).

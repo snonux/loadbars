@@ -5,8 +5,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/snonux/loadbars/internal/config"
-	"github.com/snonux/loadbars/internal/constants"
+	"git.buetow.org/loadbars/internal/config"
+	"git.buetow.org/loadbars/internal/constants"
 )
 
 func TestParseArgs_hostsMixedWithFlags(t *testing.T) {

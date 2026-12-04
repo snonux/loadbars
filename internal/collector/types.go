@@ -1,6 +1,6 @@
 package collector
 
-import "github.com/snonux/loadbars/internal/stats"
+import "git.buetow.org/loadbars/internal/stats"
 
 // Collector parsing uses the shared stats protocol types.
 type CPULine = stats.CPULine

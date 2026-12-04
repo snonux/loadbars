@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/snonux/loadbars/internal/constants"
+	"git.buetow.org/loadbars/internal/constants"
 )
 
 // Config holds all loadbars configuration (file + CLI).

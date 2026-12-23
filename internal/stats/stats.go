@@ -24,7 +24,8 @@ type HostStats struct {
 	Disk                          map[string]DiskStamp
 }
 
-// Source is the interface the display uses to read current stats.
+// Source is the interface the display uses to read current stats. The returned
+// snapshot is shared and must not be modified.
 type Source interface {
 	Snapshot() map[string]*HostStats
 }

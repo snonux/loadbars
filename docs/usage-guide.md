@@ -181,10 +181,11 @@ An idle disk bar is a dim purple, so you can tell it apart from the black
 background. Reads fill from the top (purple) and writes from the bottom (dark
 purple). The full bar height stands for the scale described below, and reads
 and writes get half of it each, so a half is full once that direction reaches
-half the scale. Partitions, loop, ram, zram
-and device-mapper devices are ignored so nothing is counted twice. In extended
+half the scale. Partitions, loop, ram, zram, device-mapper and software RAID
+(`md`) devices are ignored so nothing is counted twice. In extended
 mode (`e`) a thick light red line shows utilisation, the share of time the disk was
-busy: it moves down from the top, from 0% at the top to 100% at the bottom.
+busy: it moves down from the top, from 0% at the top to 100% at the bottom. In
+aggregate mode it is the average of all disks that have been used since boot.
 
 The scale adapts to the highest read+write throughput seen on any disk (at
 least 1 MB/s) and slowly decays again; `r` resets it to 1 MB/s, and
@@ -228,22 +229,25 @@ loadbars --cluster production              # hosts from /etc/clusters
 **How it connects.** Loadbars runs `ssh host bash -s` and sends a small
 built-in shell script over stdin. The script reads `/proc` and streams the
 numbers back: CPU about seven times a second, memory, network, load and disk
-about every three seconds. Nothing has to be installed on the servers: they only
+about every three seconds. The script starts no other processes while it runs and
+sends only the numbers that are displayed, so it costs the servers next to
+nothing. Nothing has to be installed on the servers: they only
 need bash and Linux. SSH must work without a password prompt (key in
 `~/.ssh/authorized_keys`, agent running). Loadbars passes
 `-o StrictHostKeyChecking=no`, so the key of a host you have never connected to
 is accepted without asking. Extra SSH options go in `--sshopts`,
 for example `--sshopts "-o ConnectTimeout=5 -p 2222"` (the options are split at
 spaces, so values that contain spaces or quotes do not work there); everything in
-`~/.ssh/config` (jump hosts, ports, users) applies too. If a connection fails
-or drops, loadbars reconnects with a backoff of up to 30 seconds and prints the
+`~/.ssh/config` (jump hosts, ports, users) applies too. If a connection fails,
+drops or stays silent for 30 seconds, loadbars reconnects with a backoff of up to 30 seconds and prints the
 error to the terminal. A host only gets bars once it has sent data, so a host
 that cannot be reached is simply missing from the window; check the terminal
 for its error.
 
 **Clusters.** `--cluster <name>` reads a ClusterSSH-style `/etc/clusters` file,
 where each line is a cluster name followed by hosts or other cluster names
-(`--cluster` can be combined with `--hosts`; the hosts are added together):
+(`--cluster` can be combined with `--hosts`; the hosts are added together, and a
+host that is listed more than once is monitored once):
 
 ```
 web        web01 web02 web03

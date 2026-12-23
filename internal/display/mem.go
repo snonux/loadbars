@@ -6,53 +6,27 @@ import (
 	"github.com/veandco/go-sdl2/sdl"
 )
 
-func drawMemBarSmoothed(renderer *sdl.Renderer, h *stats.HostStats, smoothed *struct{ ramUsed, swapUsed float64 }, factor float64, barW int32, x, y, barH int32) {
-	renderer.SetDrawColor(constants.Black.R, constants.Black.G, constants.Black.B, 255)
-	renderer.FillRect(&sdl.Rect{X: x, Y: y, W: barW, H: barH})
+// usedPct returns how much of total is not free, in percent (0 without a total).
+func usedPct(total, free int64) float64 {
+	if total <= 0 {
+		return 0
+	}
+	return min(max(100-100*float64(free)/float64(total), 0), 100)
+}
+
+// drawMemBarSmoothed draws RAM (left half) and swap (right half) from the bottom up.
+func drawMemBarSmoothed(p *painter, h *stats.HostStats, smoothed *struct{ ramUsed, swapUsed float64 }, factor float64, r sdl.Rect) {
+	p.background(constants.Black, r)
 	if h.Mem == nil {
 		return
 	}
-	var targetRam, targetSwap float64
-	if memTotal := h.Mem["MemTotal"]; memTotal > 0 {
-		targetRam = 100 - 100*float64(h.Mem["MemFree"])/float64(memTotal)
-		if targetRam < 0 {
-			targetRam = 0
-		}
-		if targetRam > 100 {
-			targetRam = 100
-		}
-	}
-	if swapTotal := h.Mem["SwapTotal"]; swapTotal > 0 {
-		targetSwap = 100 - 100*float64(h.Mem["SwapFree"])/float64(swapTotal)
-		if targetSwap < 0 {
-			targetSwap = 0
-		}
-		if targetSwap > 100 {
-			targetSwap = 100
-		}
-	}
-	smoothed.ramUsed += (targetRam - smoothed.ramUsed) * factor
-	smoothed.swapUsed += (targetSwap - smoothed.swapUsed) * factor
+	smoothed.ramUsed += (usedPct(h.Mem["MemTotal"], h.Mem["MemFree"]) - smoothed.ramUsed) * factor
+	smoothed.swapUsed += (usedPct(h.Mem["SwapTotal"], h.Mem["SwapFree"]) - smoothed.swapUsed) * factor
 
-	halfW := barW / 2
-	pxPerPct := float64(barH) / 100.0
-	ramUsedH := int32(smoothed.ramUsed * pxPerPct)
-	if ramUsedH > 0 {
-		renderer.SetDrawColor(constants.DarkGrey.R, constants.DarkGrey.G, constants.DarkGrey.B, 255)
-		renderer.FillRect(&sdl.Rect{X: x, Y: y + barH - ramUsedH, W: halfW, H: ramUsedH})
-	}
-	if ramFreeH := barH - ramUsedH; ramFreeH > 0 {
-		renderer.SetDrawColor(constants.Black.R, constants.Black.G, constants.Black.B, 255)
-		renderer.FillRect(&sdl.Rect{X: x, Y: y, W: halfW, H: ramFreeH})
-	}
-
-	swapUsedH := int32(smoothed.swapUsed * pxPerPct)
-	if swapUsedH > 0 {
-		renderer.SetDrawColor(constants.Grey.R, constants.Grey.G, constants.Grey.B, 255)
-		renderer.FillRect(&sdl.Rect{X: x + halfW, Y: y + barH - swapUsedH, W: halfW, H: swapUsedH})
-	}
-	if swapFreeH := barH - swapUsedH; swapFreeH > 0 {
-		renderer.SetDrawColor(constants.Black.R, constants.Black.G, constants.Black.B, 255)
-		renderer.FillRect(&sdl.Rect{X: x + halfW, Y: y, W: halfW, H: swapFreeH})
-	}
+	halfW := r.W / 2 // the right half gets the extra pixel of an odd width
+	pxPerPct := float64(r.H) / 100.0
+	ramH := int32(smoothed.ramUsed * pxPerPct)
+	p.fill(constants.DarkGrey, r.X, r.Y+r.H-ramH, halfW, ramH)
+	swapH := int32(smoothed.swapUsed * pxPerPct)
+	p.fill(constants.Grey, r.X+halfW, r.Y+r.H-swapH, r.W-halfW, swapH)
 }

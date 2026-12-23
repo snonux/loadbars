@@ -188,10 +188,9 @@ class Host:
             ctr[2] += util * loop_dt * 1000
             out.write(f"{dev}:rs={int(ctr[0])};ws={int(ctr[1])};rt=0;wt=0;io={int(ctr[2])}\n")
 
-        out.write("M CPUSTATS\n")
         for _ in range(CPU_SAMPLES):
             self.advance_cpu(time.time() - self.start, INTERVAL)
-            out.write("\n".join(self.cpu_lines()) + "\n")
+            out.write("M CPUSTATS\n" + ";".join(self.cpu_lines()) + "\nM END\n")
             out.flush()
             time.sleep(INTERVAL)
 

@@ -1,7 +1,8 @@
 package display
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 
 	"git.buetow.org/loadbars/internal/constants"
 	"git.buetow.org/loadbars/internal/stats"
@@ -13,14 +14,9 @@ func peakPctForBar(state *runState, key string, cpuAvg int, s *[10]float64) floa
 		return 0
 	}
 	userSys := (*s)[0] + (*s)[1]
-	hist := state.peakHistory[key]
-	hist = append(hist, userSys)
-	n := cpuAvg
-	if n < 1 {
-		n = 1
-	}
-	for len(hist) > n {
-		hist = hist[1:]
+	hist := append(state.peakHistory[key], userSys)
+	if drop := len(hist) - max(cpuAvg, 1); drop > 0 {
+		hist = append(hist[:0], hist[drop:]...) // move in place to keep the capacity
 	}
 	state.peakHistory[key] = hist
 	var max float64
@@ -32,33 +28,28 @@ func peakPctForBar(state *runState, key string, cpuAvg int, s *[10]float64) floa
 	return max
 }
 
+// sortedCPUNames returns the CPUs to display: the aggregate "cpu" first, followed in
+// core mode by the cores in numeric order.
 func sortedCPUNames(cpu map[string]stats.CPULine, cpuMode int) []string {
 	if cpuMode == constants.CPUModeOff {
 		return nil
 	}
 	var names []string
 	for name := range cpu {
-		if name == "cpu" {
-			names = append(names, "cpu")
-			continue
-		}
-		if cpuMode == constants.CPUModeCores {
+		if name == "cpu" || cpuMode == constants.CPUModeCores {
 			names = append(names, name)
 		}
 	}
-	sort.Slice(names, func(i, j int) bool {
-		if names[i] == "cpu" {
-			return true
-		}
-		if names[j] == "cpu" {
-			return false
-		}
-		return names[i] < names[j]
+	// All names are "cpu" plus a number, so shorter ones come first (cpu2 < cpu10).
+	slices.SortFunc(names, func(a, b string) int {
+		return cmp.Or(cmp.Compare(len(a), len(b)), cmp.Compare(a, b))
 	})
 	return names
 }
 
-// cpuBarTargetPcts returns the 9 segment percentages (system, user, nice, idle, iowait, irq, softirq, guest, steal) from cur/prev delta.
+// cpuBarTargetPcts returns the 10 segment percentages (system, user, nice, idle, iowait, irq, softirq,
+// guest, steal, guest nice) from cur/prev delta. The kernel counts guest time as user and guest
+// nice time as nice too, so it is subtracted there.
 func cpuBarTargetPcts(cur, prev stats.CPULine) (out [10]float64, ok bool) {
 	totalCur := cur.Total()
 	totalPrev := prev.Total()
@@ -70,8 +61,8 @@ func cpuBarTargetPcts(cur, prev stats.CPULine) (out [10]float64, ok bool) {
 		return out, false
 	}
 	out[0] = float64(cur.System-prev.System) / scale
-	out[1] = float64(cur.User-prev.User) / scale
-	out[2] = float64(cur.Nice-prev.Nice) / scale
+	out[1] = float64((cur.User-cur.Guest)-(prev.User-prev.Guest)) / scale
+	out[2] = float64((cur.Nice-cur.GuestNice)-(prev.Nice-prev.GuestNice)) / scale
 	out[3] = float64(cur.Idle-prev.Idle) / scale
 	out[4] = float64(cur.Iowait-prev.Iowait) / scale
 	out[5] = float64(cur.IRQ-prev.IRQ) / scale
@@ -103,49 +94,52 @@ func normalizePcts(s *[10]float64) {
 	}
 }
 
-func drawCPUBarFromPcts(renderer *sdl.Renderer, s *[10]float64, barW int32, x, y, barH int32, extended bool, peakPct float64) {
-	renderer.SetDrawColor(constants.Black.R, constants.Black.G, constants.Black.B, 255)
-	renderer.FillRect(&sdl.Rect{X: x, Y: y, W: barW, H: barH})
-	if s == nil {
-		return
-	}
-	pxPerPct := float64(barH) / 100.0
-	curY := float64(y + barH)
-	fill := func(r, g, b uint8, pct float64) {
-		hh := int32(pct * pxPerPct)
-		if hh < 1 && pct > 0 {
-			hh = 1
+// cpuSegments lists the segments of a CPU bar from the bottom up: the index in the
+// percentages and the color. Idle is not drawn; it only takes up space.
+var cpuSegments = [...]struct {
+	idx   int
+	color constants.RGB
+}{
+	{0, constants.Blue},      // system
+	{1, constants.Yellow},    // user
+	{2, constants.Green},     // nice
+	{9, constants.LimeGreen}, // guest nice
+	{cpuIdle, constants.Black},
+	{4, constants.Purple}, // iowait
+	{5, constants.White},  // IRQ
+	{6, constants.White},  // soft IRQ
+	{7, constants.Red},    // guest
+	{8, constants.Red},    // steal
+}
+
+// cpuIdle is the index of the idle percentage.
+const cpuIdle = 3
+
+func drawCPUBarFromPcts(p *painter, s *[10]float64, r sdl.Rect, extended bool, peakPct float64) {
+	p.background(constants.Black, r)
+	pxPerPct := float64(r.H) / 100.0
+	curY := r.Y + r.H
+	for _, seg := range cpuSegments {
+		pct := s[seg.idx]
+		if pct <= 0 {
+			continue
 		}
-		curY -= float64(hh)
-		renderer.SetDrawColor(r, g, b, 255)
-		renderer.FillRect(&sdl.Rect{X: x, Y: int32(curY), W: barW, H: hh})
+		h := max(int32(pct*pxPerPct), 1)
+		curY -= h
+		if seg.idx != cpuIdle {
+			p.fill(seg.color, r.X, curY, r.W, h)
+		}
 	}
-	fill(constants.Blue.R, constants.Blue.G, constants.Blue.B, (*s)[0])
-	fill(constants.Yellow.R, constants.Yellow.G, constants.Yellow.B, (*s)[1])
-	fill(constants.Green.R, constants.Green.G, constants.Green.B, (*s)[2])
-	fill(constants.LimeGreen.R, constants.LimeGreen.G, constants.LimeGreen.B, (*s)[9])
-	fill(constants.Black.R, constants.Black.G, constants.Black.B, (*s)[3])
-	fill(constants.Purple.R, constants.Purple.G, constants.Purple.B, (*s)[4])
-	fill(constants.White.R, constants.White.G, constants.White.B, (*s)[5])
-	fill(constants.White.R, constants.White.G, constants.White.B, (*s)[6])
-	fill(constants.Red.R, constants.Red.G, constants.Red.B, (*s)[7])
-	fill(constants.Red.R, constants.Red.G, constants.Red.B, (*s)[8])
 	if !extended || peakPct <= 0 {
 		return
 	}
-	peakY := y + barH - int32(peakPct*pxPerPct)
-	if peakY < y {
-		peakY = y
+	peakY := r.Y + r.H - int32(peakPct*pxPerPct)
+	peakY = min(max(peakY, r.Y), r.Y+r.H-1)
+	color := constants.Yellow
+	if peakPct > constants.UserOrangeThreshold {
+		color = constants.Orange
+	} else if peakPct > constants.UserYellowThreshold {
+		color = constants.Yellow0
 	}
-	if peakY >= y+barH {
-		peakY = y + barH - 1
-	}
-	if peakPct > float64(constants.UserOrangeThreshold) {
-		renderer.SetDrawColor(constants.Orange.R, constants.Orange.G, constants.Orange.B, 255)
-	} else if peakPct > float64(constants.UserYellowThreshold) {
-		renderer.SetDrawColor(constants.Yellow0.R, constants.Yellow0.G, constants.Yellow0.B, 255)
-	} else {
-		renderer.SetDrawColor(constants.Yellow.R, constants.Yellow.G, constants.Yellow.B, 255)
-	}
-	renderer.FillRect(&sdl.Rect{X: x, Y: peakY, W: barW, H: 1})
+	p.fill(color, r.X, peakY, r.W, 1)
 }

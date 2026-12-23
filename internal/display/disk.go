@@ -1,7 +1,6 @@
 package display
 
 import (
-	"regexp"
 	"sort"
 	"strings"
 
@@ -10,22 +9,50 @@ import (
 	"github.com/veandco/go-sdl2/sdl"
 )
 
-// partitionSuffix matches trailing partition numbers on SCSI-style names (sda1, vda2, xvda3)
-// and NVMe partition suffixes (nvme0n1p1). Loop, ram, and dm- devices are handled separately.
-var partitionSuffix = regexp.MustCompile(`^(sd|vd|xvd|hd)[a-z]+\d+$`)
-var nvmePartition = regexp.MustCompile(`^nvme\d+n\d+p\d+$`)
+// ignoredDiskPrefixes are virtual devices and those stacked on top of other disks,
+// whose I/O would be counted twice (device-mapper, software RAID).
+var ignoredDiskPrefixes = []string{"loop", "ram", "zram", "dm-", "md"}
+
+// letterDiskPrefixes are disks named with letters, so that digits after them are the
+// partition: sda1, vda2, xvda3, hda1.
+var letterDiskPrefixes = []string{"sd", "vd", "xvd", "hd"}
+
+// numberedDiskPrefixes are disks whose name ends with a number, so that the partition
+// is separated by a "p": nvme0n1p1, mmcblk0p2, nbd0p1.
+var numberedDiskPrefixes = []string{"nvme", "mmcblk", "nbd"}
 
 // isWholeDisk returns true if the device name represents a whole disk (not a partition,
-// loop, ram, or device-mapper device). Used to filter /proc/diskstats entries.
+// loop, ram, device-mapper or md device). Used to filter /proc/diskstats entries.
+// It runs for every device in every frame, hence no regular expressions.
 func isWholeDisk(name string) bool {
-	if strings.HasPrefix(name, "loop") || strings.HasPrefix(name, "ram") || strings.HasPrefix(name, "dm-") || strings.HasPrefix(name, "zram") {
-		return false
+	for _, p := range ignoredDiskPrefixes {
+		if strings.HasPrefix(name, p) {
+			return false
+		}
 	}
-	if partitionSuffix.MatchString(name) {
-		return false
+	base := strings.TrimRight(name, "0123456789")
+	if base == name {
+		return true // no number at the end
 	}
-	if nvmePartition.MatchString(name) {
-		return false
+	for _, p := range letterDiskPrefixes {
+		if rest, ok := strings.CutPrefix(base, p); ok && rest != "" && isLowerLetters(rest) {
+			return false
+		}
+	}
+	for _, p := range numberedDiskPrefixes {
+		if rest, ok := strings.CutPrefix(base, p); ok {
+			disk, isPart := strings.CutSuffix(rest, "p")
+			return !isPart || disk == ""
+		}
+	}
+	return true
+}
+
+func isLowerLetters(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
 	}
 	return true
 }
@@ -51,171 +78,127 @@ func sortedDiskNames(disk map[string]stats.DiskStamp, diskMode int) []string {
 	}
 }
 
-// sumAllDisks sums sectors and picks the latest timestamp across all whole-disk devices.
-func sumAllDisks(disk map[string]stats.DiskStamp) stats.DiskStamp {
-	var sum stats.DiskStamp
-	for dev, ds := range disk {
-		if !isWholeDisk(dev) {
+// diskRate is what a disk bar shows: the throughput in bytes/sec and the share of
+// time it was busy (0..1) between the last two samples.
+type diskRate struct{ read, write, util float64 }
+
+// updateDiskRates computes the rates of all disk bars for which the collector has
+// delivered a new sample. Samples arrive only every few seconds; in between, the last
+// rate stays valid.
+func updateDiskRates(snap map[string]*stats.HostStats, bars []barDescriptor, state *runState) {
+	for i := range bars {
+		bar := &bars[i]
+		if bar.kind != barDisk {
 			continue
 		}
-		sum.SectorsRead += ds.SectorsRead
-		sum.SectorsWrite += ds.SectorsWrite
-		sum.IoTicks += ds.IoTicks
-		if ds.Stamp > sum.Stamp {
-			sum.Stamp = ds.Stamp
+		cur := snap[bar.host].Disk
+		rate, status := diskRateBetween(cur, state.prevDisk[bar.key], bar.diskName)
+		if status == sampleUnchanged {
+			continue
+		}
+		if status == sampleNew {
+			state.diskRates[bar.key] = rate
+		}
+		state.prevDisk[bar.key] = cur
+	}
+}
+
+// sampleStatus is the result of comparing two samples.
+type sampleStatus int
+
+const (
+	sampleFirst     sampleStatus = iota // nothing to compare with yet
+	sampleUnchanged                     // both are the same sample
+	sampleNew                           // the rate between them is known
+)
+
+// diskRateBetween returns the rate of the named disk, or of all whole disks together for
+// "all". Deltas are taken per disk, so that one which appears or disappears does not
+// distort the sum.
+func diskRateBetween(cur, prev map[string]stats.DiskStamp, name string) (rate diskRate, status sampleStatus) {
+	usedDisks := 0
+	for dev, c := range cur {
+		if dev != name && (name != "all" || !isWholeDisk(dev)) {
+			continue
+		}
+		p, ok := prev[dev]
+		if !ok {
+			continue
+		}
+		dt := c.Stamp - p.Stamp
+		if dt <= 0 {
+			return diskRate{}, sampleUnchanged
+		}
+		status = sampleNew
+		rate.read += perSecond(c.SectorsRead-p.SectorsRead, dt) * 512
+		rate.write += perSecond(c.SectorsWrite-p.SectorsWrite, dt) * 512
+		if c.IoTicks > 0 {
+			// Average over the disks that have ever done any I/O: an empty CD drive
+			// should not halve the utilization of the only real disk.
+			usedDisks++
+			rate.util += min(perSecond(c.IoTicks-p.IoTicks, dt)/1000, 1) // ticks are ms
 		}
 	}
-	return sum
+	rate.util /= float64(max(usedDisks, 1))
+	return rate, status
 }
 
 // updateDiskPeak updates the auto-scale disk peak (bytes/sec) with slow decay.
 // When diskMax > 0, the fixed value is used instead.
-func updateDiskPeak(snap map[string]*stats.HostStats, state *runState, diskMax float64) {
+func updateDiskPeak(bars []barDescriptor, state *runState, diskMax float64) {
 	if diskMax > 0 {
 		state.diskPeak = diskMax
 		return
 	}
 	// Slow per-frame decay toward idle baseline
-	state.diskPeak *= 0.9999
-	const floorBps = 1048576.0 // 1 MB/s floor
-	if state.diskPeak < floorBps {
-		state.diskPeak = floorBps
-	}
-	// Scan current disk data to find if any host exceeds the peak
-	for host, h := range snap {
-		if h == nil || h.Disk == nil {
-			continue
-		}
-		diskNames := sortedDiskNames(h.Disk, state.diskMode)
-		for _, name := range diskNames {
-			key := host + ";disk;" + name
-			var cur stats.DiskStamp
-			if name == "all" {
-				cur = sumAllDisks(h.Disk)
-			} else {
-				cur = h.Disk[name]
-			}
-			prev, ok := state.prevDisk[key]
-			if !ok || cur.Stamp <= prev.Stamp || prev.Stamp == 0 {
-				continue
-			}
-			dt := cur.Stamp - prev.Stamp
-			if dt <= 0 {
-				continue
-			}
-			readBps := float64(cur.SectorsRead-prev.SectorsRead) * 512 / dt
-			writeBps := float64(cur.SectorsWrite-prev.SectorsWrite) * 512 / dt
-			totalBps := readBps + writeBps
-			if totalBps > state.diskPeak {
-				state.diskPeak = totalBps
-			}
+	state.diskPeak = max(state.diskPeak*0.9999, diskPeakFloor)
+	for i := range bars {
+		if bars[i].kind == barDisk {
+			rate := state.diskRates[bars[i].key]
+			state.diskPeak = max(state.diskPeak, rate.read+rate.write)
 		}
 	}
 }
 
-// drawDiskBarSmoothed draws a single disk bar with read (top, purple) and write (bottom,
-// darker purple). Returns the current DiskStamp to be stored as previous for the next frame.
-func drawDiskBarSmoothed(renderer *sdl.Renderer, cur stats.DiskStamp, state *runState, smoothed *struct{ readPct, writePct float64 }, prev stats.DiskStamp, factor float64, barW, x, y, barH int32, extended bool) stats.DiskStamp {
-	// Clear this slot to a dim purple so the bar is visible even when idle.
-	// This distinguishes "disk bar present but idle" from background.
-	renderer.SetDrawColor(0x18, 0x00, 0x28, 255)
-	renderer.FillRect(&sdl.Rect{X: x, Y: y, W: barW, H: barH})
+// drawDiskBar draws a single disk bar with read (from the top, purple) and write (from
+// the bottom, darker purple) as a share of diskPeak, gliding toward the current rate
+// with every frame. In extended mode a line shows the utilization.
+func drawDiskBar(p *painter, state *runState, key string, factor float64, r sdl.Rect) {
+	// A dim purple distinguishes "disk bar present but idle" from the background.
+	p.background(constants.RGB{R: 0x18, G: 0x00, B: 0x28}, r)
 
-	// Only recompute when the collector has provided new data (same guard as net bars).
-	if cur.Stamp > prev.Stamp && prev.Stamp > 0 {
-		prev = smoothDiskUtilization(cur, prev, state, smoothed, factor)
-	} else if prev.Stamp == 0 && cur.Stamp > 0 {
-		// First sample: record it but can't compute delta yet.
-		prev = cur
+	smoothed := state.smoothedDisk[key]
+	if smoothed == nil {
+		smoothed = &struct{ readPct, writePct float64 }{}
+		state.smoothedDisk[key] = smoothed
 	}
+	rate, ok := state.diskRates[key]
+	if !ok {
+		return // needs two samples
+	}
+	smoothed.readPct += (100*rate.read/state.diskPeak - smoothed.readPct) * factor
+	smoothed.writePct += (100*rate.write/state.diskPeak - smoothed.writePct) * factor
 
-	drawDiskHalves(renderer, smoothed, x, y, barW, barH)
+	halfH := r.H / 2
+	pxPerPct := float64(r.H) / 100.0
+	readH := int32(min(smoothed.readPct, 100) * pxPerPct)
+	readH = min(readH, halfH)
+	p.fill(constants.DiskRead, r.X, r.Y, r.W, readH)
+	writeH := int32(min(smoothed.writePct, 100) * pxPerPct)
+	writeH = min(writeH, halfH)
+	p.fill(constants.DiskWrite, r.X, r.Y+r.H-writeH, r.W, writeH)
 
-	// In extended mode, overlay a utilization % line
-	if extended && prev.Stamp > 0 {
-		drawDiskUtilLine(renderer, cur, prev, x, y, barW, barH)
-	}
-	return prev
-}
-
-// smoothDiskUtilization computes read/write throughput as % of diskPeak and smooths.
-func smoothDiskUtilization(cur, prev stats.DiskStamp, state *runState, smoothed *struct{ readPct, writePct float64 }, factor float64) stats.DiskStamp {
-	peak := state.diskPeak
-	if peak <= 0 {
-		peak = 1048576 // 1 MB/s fallback
-	}
-	dt := cur.Stamp - prev.Stamp
-	if dt > 0 {
-		deltaRead := cur.SectorsRead - prev.SectorsRead
-		deltaWrite := cur.SectorsWrite - prev.SectorsWrite
-		if deltaRead < 0 {
-			deltaRead = 0
-		}
-		if deltaWrite < 0 {
-			deltaWrite = 0
-		}
-		readBps := float64(deltaRead) * 512 / dt
-		writeBps := float64(deltaWrite) * 512 / dt
-		targetRead := 100 * readBps / peak
-		targetWrite := 100 * writeBps / peak
-		smoothed.readPct += (targetRead - smoothed.readPct) * factor
-		smoothed.writePct += (targetWrite - smoothed.writePct) * factor
-	}
-	return cur // advance the baseline
-}
-
-// drawDiskHalves draws read from top (purple) and write from bottom (darker purple).
-func drawDiskHalves(renderer *sdl.Renderer, smoothed *struct{ readPct, writePct float64 }, x, y, barW, barH int32) {
-	halfH := barH / 2
-	pxPerPct := float64(barH) / 100.0
-
-	// Read from top (purple)
-	readH := int32(smoothed.readPct * pxPerPct)
-	if readH > halfH {
-		readH = halfH
-	}
-	if readH > 0 {
-		renderer.SetDrawColor(constants.DiskRead.R, constants.DiskRead.G, constants.DiskRead.B, 255)
-		renderer.FillRect(&sdl.Rect{X: x, Y: y, W: barW, H: readH})
-	}
-
-	// Write from bottom (darker purple)
-	writeH := int32(smoothed.writePct * pxPerPct)
-	if writeH > halfH {
-		writeH = halfH
-	}
-	if writeH > 0 {
-		renderer.SetDrawColor(constants.DiskWrite.R, constants.DiskWrite.G, constants.DiskWrite.B, 255)
-		renderer.FillRect(&sdl.Rect{X: x, Y: y + barH - writeH, W: barW, H: writeH})
+	if state.extended {
+		drawDiskUtilLine(p, rate.util, r)
 	}
 }
 
-// drawDiskUtilLine draws a 3px-thick horizontal line showing disk utilization %
-// (fraction of time the device had I/O in progress) in extended mode.
-func drawDiskUtilLine(renderer *sdl.Renderer, cur, prev stats.DiskStamp, x, y, barW, barH int32) {
-	dt := cur.Stamp - prev.Stamp
-	if dt <= 0 {
-		return
-	}
-	// IoTicks is cumulative ms; utilization = delta_io_ticks / (dt * 1000)
-	deltaIo := cur.IoTicks - prev.IoTicks
-	if deltaIo < 0 {
-		deltaIo = 0
-	}
-	utilPct := float64(deltaIo) / (dt * 1000) * 100
-	if utilPct > 100 {
-		utilPct = 100
-	}
-	lineY := y + int32(utilPct/100*float64(barH))
-	if lineY >= y+barH {
-		lineY = y + barH - 1
-	}
-	renderer.SetDrawColor(constants.DiskUtil.R, constants.DiskUtil.G, constants.DiskUtil.B, 255)
-	// Draw 3px band for visibility
-	for dy := int32(-1); dy <= 1; dy++ {
-		ly := lineY + dy
-		if ly >= y && ly < y+barH {
-			renderer.DrawLine(x, ly, x+barW-1, ly)
-		}
-	}
+// drawDiskUtilLine draws a 3px-thick horizontal line showing disk utilization
+// (fraction of time the device had I/O in progress), from 0% at the top to 100% at
+// the bottom.
+func drawDiskUtilLine(p *painter, util float64, r sdl.Rect) {
+	lineY := r.Y + min(int32(util*float64(r.H)), r.H-1)
+	top := max(lineY-1, r.Y)
+	bottom := min(lineY+2, r.Y+r.H)
+	p.fill(constants.DiskUtil, r.X, top, r.W, bottom-top)
 }

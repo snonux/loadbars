@@ -1,71 +1,54 @@
 package app
 
 import (
+	"slices"
 	"testing"
 
 	"git.buetow.org/loadbars/internal/collector"
 	"git.buetow.org/loadbars/internal/stats"
 )
 
-func TestSetDisk(t *testing.T) {
+func TestStore_SectionsAreKeptSeparately(t *testing.T) {
 	s := NewStore()
-	disk := collector.DiskLine{
-		Device:       "sda",
-		SectorsRead:  1000,
-		SectorsWrite: 2000,
-		IoTicks:      50,
-	}
-	s.SetDisk("host1", "sda", disk, 1.0)
+	s.SetDisk("host1", map[string]stats.DiskStamp{"sda": {SectorsRead: 1000, SectorsWrite: 2000, IoTicks: 50, Stamp: 1}})
+	s.SetMem("host1", map[string]int64{"MemTotal": 7})
+	s.SetNet("host1", map[string]stats.NetStamp{"eth0": {B: 8}})
+	s.SetCPU("host1", map[string]collector.CPULine{"cpu": {User: 9}})
+	s.SetLoadAvg("host1", collector.LoadAvg{Load1: "1", Load5: "2", Load15: "3"})
+	s.SetMem("host2", map[string]int64{"MemTotal": 1})
 
 	snap := s.Snapshot()
 	h := snap["host1"]
-	if h == nil {
-		t.Fatal("expected host1 in snapshot")
+	if len(snap) != 2 || h == nil {
+		t.Fatalf("got hosts %v, want host1 and host2", snap)
 	}
-	ds, ok := h.Disk["sda"]
-	if !ok {
-		t.Fatal("expected sda in Disk map")
-	}
-	if ds.SectorsRead != 1000 || ds.SectorsWrite != 2000 || ds.IoTicks != 50 || ds.Stamp != 1.0 {
-		t.Errorf("disk stamp mismatch: got %+v", ds)
+	want := stats.DiskStamp{SectorsRead: 1000, SectorsWrite: 2000, IoTicks: 50, Stamp: 1}
+	if h.Disk["sda"] != want || h.Mem["MemTotal"] != 7 || h.Net["eth0"].B != 8 || h.CPU["cpu"].User != 9 ||
+		h.LoadAvg1 != "1" || h.LoadAvg5 != "2" || h.LoadAvg15 != "3" {
+		t.Errorf("sections mixed up: %+v", h)
 	}
 }
 
-func TestSnapshotDiskDeepCopy(t *testing.T) {
+func TestStore_SnapshotIsNotChangedByUpdates(t *testing.T) {
 	s := NewStore()
-	disk := collector.DiskLine{
-		Device:       "sda",
-		SectorsRead:  100,
-		SectorsWrite: 200,
-	}
-	s.SetDisk("host1", "sda", disk, 1.0)
-
+	s.SetDisk("host1", map[string]stats.DiskStamp{"sda": {SectorsRead: 100}, "sdb": {}})
 	snap1 := s.Snapshot()
 
-	// Mutate the store after snapshot
-	disk2 := collector.DiskLine{
-		Device:       "sda",
-		SectorsRead:  999,
-		SectorsWrite: 888,
-	}
-	s.SetDisk("host1", "sda", disk2, 2.0)
+	s.SetDisk("host1", map[string]stats.DiskStamp{"sda": {SectorsRead: 999}})
+	s.SetLoadAvg("host2", collector.LoadAvg{})
 
-	// snap1 should be unchanged (deep copy)
-	ds := snap1["host1"].Disk["sda"]
-	if ds.SectorsRead != 100 || ds.SectorsWrite != 200 {
-		t.Errorf("snapshot was mutated: got sr=%d sw=%d, want sr=100 sw=200",
-			ds.SectorsRead, ds.SectorsWrite)
+	if got := snap1["host1"].Disk["sda"].SectorsRead; got != 100 || len(snap1) != 1 {
+		t.Errorf("snapshot was changed: sr=%d hosts=%d, want sr=100 hosts=1", got, len(snap1))
 	}
-
-	// Verify new snapshot has updated values
 	snap2 := s.Snapshot()
-	ds2 := snap2["host1"].Disk["sda"]
-	if ds2.SectorsRead != 999 || ds2.SectorsWrite != 888 {
-		t.Errorf("snap2: got sr=%d sw=%d, want sr=999 sw=888",
-			ds2.SectorsRead, ds2.SectorsWrite)
+	if got := snap2["host1"].Disk; got["sda"].SectorsRead != 999 || len(got) != 1 || len(snap2) != 2 {
+		t.Errorf("new snapshot is not current: %+v, %d hosts", got, len(snap2))
 	}
 }
 
-// Ensure Store still satisfies the collector.StatsStore interface (which now includes SetDisk).
-var _ collector.StatsStore = (*Store)(nil)
-var _ stats.Source = (*Store)(nil)
+func TestUniqueHosts(t *testing.T) {
+	got := uniqueHosts([]string{"a", "b:root", "a", "b", "a:bob", "c"})
+	if want := []string{"a", "b:root", "c"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}

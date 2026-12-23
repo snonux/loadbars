@@ -6,9 +6,10 @@ type CPULine struct {
 	User, Nice, System, Idle, Iowait, IRQ, SoftIRQ, Steal, Guest, GuestNice int64
 }
 
-// Total returns sum of all CPU counters.
+// Total returns the total CPU time. Guest and GuestNice are left out because the
+// kernel already includes them in User and Nice.
 func (c CPULine) Total() int64 {
-	return c.User + c.Nice + c.System + c.Idle + c.Iowait + c.IRQ + c.SoftIRQ + c.Steal + c.Guest + c.GuestNice
+	return c.User + c.Nice + c.System + c.Idle + c.Iowait + c.IRQ + c.SoftIRQ + c.Steal
 }
 
 // MemLine is one key from /proc/meminfo (e.g. MemTotal, MemFree).

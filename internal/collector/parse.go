@@ -2,28 +2,35 @@ package collector
 
 import (
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 )
 
-// Mem key regex: "MemTotal:    12345 kB" -> MemTotal, 12345
-var memRegex = regexp.MustCompile(`^([A-Za-z0-9_]+):\s*(\d+)`)
+// nextField returns the first whitespace-separated field of s and what follows it.
+// Looping over it avoids the slice that strings.Fields allocates for every line.
+func nextField(s string) (field, rest string) {
+	s = strings.TrimLeft(s, " \t")
+	if i := strings.IndexAny(s, " \t"); i >= 0 {
+		return s[:i], s[i+1:]
+	}
+	return s, ""
+}
 
 // ParseCPULine parses a /proc/stat line: "cpu 100 0 50 200 0 0 0 0 0 0" (name + 10 numbers).
 // Older kernels may have fewer fields; missing ones are treated as 0.
 func ParseCPULine(line string) (CPULine, error) {
-	fields := strings.Fields(line)
-	if len(fields) < 2 {
+	name, rest := nextField(line)
+	field, rest := nextField(rest)
+	if field == "" {
 		return CPULine{}, fmt.Errorf("cpu line too short: %q", line)
 	}
-	nums := make([]int64, 10)
-	for i := 1; i < len(fields) && i-1 < 10; i++ {
-		n, _ := strconv.ParseInt(fields[i], 10, 64)
-		nums[i-1] = n
+	var nums [10]int64
+	for i := 0; i < len(nums) && field != ""; i++ {
+		nums[i], _ = strconv.ParseInt(field, 10, 64)
+		field, rest = nextField(rest)
 	}
 	return CPULine{
-		Name:      fields[0],
+		Name:      name,
 		User:      nums[0],
 		Nice:      nums[1],
 		System:    nums[2],
@@ -39,30 +46,42 @@ func ParseCPULine(line string) (CPULine, error) {
 
 // ParseMemLine parses a /proc/meminfo line: "MemTotal:       123456 kB".
 func ParseMemLine(line string) (MemLine, bool) {
-	m := memRegex.FindStringSubmatch(line)
-	if m == nil {
+	key, rest, ok := strings.Cut(line, ":")
+	if !ok || key == "" {
 		return MemLine{}, false
 	}
-	v, _ := strconv.ParseInt(m[2], 10, 64)
-	return MemLine{Key: m[1], Value: v}, true
+	num, _ := nextField(rest)
+	v, err := strconv.ParseInt(num, 10, 64)
+	if err != nil {
+		return MemLine{}, false
+	}
+	return MemLine{Key: key, Value: v}, true
+}
+
+// nextPair returns the first "key=value" pair of s, where pairs are separated by
+// ";" or a space, and what follows it. An invalid value is returned as 0.
+func nextPair(s string) (key string, value int64, rest string) {
+	pair := s
+	if i := strings.IndexAny(s, "; "); i >= 0 {
+		pair, rest = s[:i], s[i+1:]
+	}
+	key, num, _ := strings.Cut(pair, "=")
+	value, _ = strconv.ParseInt(num, 10, 64)
+	return key, value, rest
 }
 
 // ParseNetLine parses a protocol net line: "eth0:b=0;tb=0;p=0;tp=0 e=0;te=0;d=0;td=0".
 // There may be a space between first block (b,tb,p,tp) and second (e,te,d,td).
 func ParseNetLine(line string) (NetLine, error) {
-	parts := strings.SplitN(line, ":", 2)
-	if len(parts) != 2 {
+	iface, rest, ok := strings.Cut(line, ":")
+	if !ok {
 		return NetLine{}, fmt.Errorf("net line missing colon: %q", line)
 	}
-	net := NetLine{Iface: strings.TrimSpace(parts[0])}
-	rest := strings.ReplaceAll(parts[1], " ", ";")
-	for _, pair := range strings.Split(rest, ";") {
-		kv := strings.SplitN(pair, "=", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		k := strings.TrimSpace(kv[0])
-		v, _ := strconv.ParseInt(strings.TrimSpace(kv[1]), 10, 64)
+	net := NetLine{Iface: strings.TrimSpace(iface)}
+	for rest != "" {
+		var k string
+		var v int64
+		k, v, rest = nextPair(rest)
 		switch k {
 		case "b":
 			net.B = v
@@ -87,34 +106,26 @@ func ParseNetLine(line string) (NetLine, error) {
 
 // ParseLoadAvg parses "1.0;0.5;0.2" into Load1, Load5, Load15.
 func ParseLoadAvg(line string) LoadAvg {
-	parts := strings.SplitN(line, ";", 3)
-	l := LoadAvg{}
-	if len(parts) > 0 {
-		l.Load1 = strings.TrimSpace(parts[0])
+	load1, rest, _ := strings.Cut(line, ";")
+	load5, load15, _ := strings.Cut(rest, ";")
+	return LoadAvg{
+		Load1:  strings.TrimSpace(load1),
+		Load5:  strings.TrimSpace(load5),
+		Load15: strings.TrimSpace(load15),
 	}
-	if len(parts) > 1 {
-		l.Load5 = strings.TrimSpace(parts[1])
-	}
-	if len(parts) > 2 {
-		l.Load15 = strings.TrimSpace(parts[2])
-	}
-	return l
 }
 
 // ParseDiskLine parses "device:rs=N;ws=N;rt=N;wt=N;io=N" from the M DISKSTATS section.
 func ParseDiskLine(line string) (DiskLine, error) {
-	parts := strings.SplitN(line, ":", 2)
-	if len(parts) != 2 {
+	device, rest, ok := strings.Cut(line, ":")
+	if !ok {
 		return DiskLine{}, fmt.Errorf("disk line missing colon: %q", line)
 	}
-	d := DiskLine{Device: strings.TrimSpace(parts[0])}
-	for _, pair := range strings.Split(parts[1], ";") {
-		kv := strings.SplitN(pair, "=", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		k := strings.TrimSpace(kv[0])
-		v, _ := strconv.ParseInt(strings.TrimSpace(kv[1]), 10, 64)
+	d := DiskLine{Device: strings.TrimSpace(device)}
+	for rest != "" {
+		var k string
+		var v int64
+		k, v, rest = nextPair(rest)
 		switch k {
 		case "rs":
 			d.SectorsRead = v

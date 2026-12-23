@@ -47,8 +47,7 @@ func tooltipLines(bar *barDescriptor, snap map[string]*stats.HostStats, cfg *con
 // cpuTooltipLines returns tooltip text for a CPU bar showing smoothed percentages.
 func cpuTooltipLines(bar *barDescriptor, h *stats.HostStats, state *runState) []string {
 	lines := []string{fmt.Sprintf("%s [%s]", bar.host, bar.cpuName)}
-	key := bar.host + ";" + bar.cpuName
-	s := state.smoothedCPU[key]
+	s := state.smoothedCPU[cpuKey(bar.host, bar.cpuName)]
 	if s == nil {
 		lines = append(lines, "No data yet")
 		return lines
@@ -136,8 +135,7 @@ func diskTooltipLines(bar *barDescriptor, h *stats.HostStats, cfg *config.Config
 		label = "all"
 	}
 	lines := []string{fmt.Sprintf("%s [disk:%s]", bar.host, label)}
-	key := bar.host + ";disk;" + label
-	sm := state.smoothedDisk[key]
+	sm := state.smoothedDisk[diskKey(bar.host, label)]
 	if sm == nil {
 		lines = append(lines, "No data yet")
 		return lines
@@ -145,7 +143,7 @@ func diskTooltipLines(bar *barDescriptor, h *stats.HostStats, cfg *config.Config
 	// Compute MB/s from smoothed percentages and current peak
 	peak := state.diskPeak
 	if peak <= 0 {
-		peak = 1048576
+		peak = diskPeakFloor
 	}
 	readMBs := sm.readPct / 100 * peak / 1048576
 	writeMBs := sm.writePct / 100 * peak / 1048576
@@ -217,44 +215,22 @@ func drawTooltip(renderer *sdl.Renderer, lines []string, mx, my, winW, winH int3
 
 	// Light text
 	renderer.SetDrawColor(0xE0, 0xE0, 0xE0, 255)
+	var text []sdl.Rect
 	ty := by + tooltipPadY
 	for _, l := range lines {
-		drawString(renderer, l, bx+tooltipPadX, ty, tooltipScale)
+		text = appendString(text, l, bx+tooltipPadX, ty, tooltipScale)
 		ty += lineH
 	}
-}
-
-// invertHostBars draws a color-inversion overlay on all bars belonging to the given host.
-// Uses SDL custom blend mode: src factor = ONE_MINUS_DST_COLOR, so drawing white
-// produces (1 - dst) = inverted colors.
-func invertHostBars(renderer *sdl.Renderer, bars []barDescriptor, host string) {
-	invertBlend := sdl.ComposeCustomBlendMode(
-		sdl.BLENDFACTOR_ONE_MINUS_DST_COLOR, sdl.BLENDFACTOR_ZERO, sdl.BLENDOPERATION_ADD,
-		sdl.BLENDFACTOR_ONE, sdl.BLENDFACTOR_ZERO, sdl.BLENDOPERATION_ADD,
-	)
-	renderer.SetDrawBlendMode(invertBlend)
-	renderer.SetDrawColor(255, 255, 255, 255)
-	for i := range bars {
-		if bars[i].host == host {
-			renderer.FillRect(&bars[i].rect)
-		}
+	if len(text) > 0 {
+		renderer.FillRects(text) // one call for all characters
 	}
-	renderer.SetDrawBlendMode(sdl.BLENDMODE_NONE)
 }
 
-// drawOverlay handles the full mouse-over effect: builds the bar map, performs
-// hit testing, inverts the hovered host's bars, and draws the tooltip.
-func drawOverlay(renderer *sdl.Renderer, snap map[string]*stats.HostStats, cfg *config.Config, state *runState) {
-	// Hide tooltip and inversion when mouse has been idle for 3 seconds
+// hoveredBar returns the bar under the mouse pointer. It returns nil if there is none,
+// or if the mouse has been idle for a while, which hides the tooltip and highlight.
+func hoveredBar(bars []barDescriptor, state *runState) *barDescriptor {
 	if state.mouseLastMove.IsZero() || time.Since(state.mouseLastMove) > mouseIdleTimeout {
-		return
+		return nil
 	}
-	bars := buildBarMap(snap, cfg, state)
-	hit := hitTest(bars, state.mouseX, state.mouseY)
-	if hit == nil {
-		return
-	}
-	invertHostBars(renderer, bars, hit.host)
-	lines := tooltipLines(hit, snap, cfg, state)
-	drawTooltip(renderer, lines, state.mouseX, state.mouseY, state.winW, state.winH)
+	return hitTest(bars, state.mouseX, state.mouseY)
 }

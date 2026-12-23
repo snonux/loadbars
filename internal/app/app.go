@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -23,8 +22,7 @@ func Run(cfg *config.Config) error {
 	store := NewStore()
 
 	var wg sync.WaitGroup
-	for _, host := range cfg.Hosts {
-		h := host
+	for _, h := range uniqueHosts(cfg.Hosts) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -51,7 +49,7 @@ func runCollectorLoop(ctx context.Context, host string, cfg *config.Config, stor
 			err = errors.New("connection closed")
 		}
 		fmt.Fprintf(os.Stderr, "!!! collector %s failed: %v\n", host, err)
-		if !isRemoteHost(host) {
+		if !collector.IsRemote(host) {
 			return
 		}
 		if time.Since(started) > time.Minute {
@@ -73,10 +71,17 @@ func runCollectorLoop(ctx context.Context, host string, cfg *config.Config, stor
 	}
 }
 
-func isRemoteHost(host string) bool {
-	host = strings.TrimSpace(host)
-	if i := strings.Index(host, ":"); i >= 0 {
-		host = strings.TrimSpace(host[:i])
+// uniqueHosts drops repeated hosts, e.g. one that is given as an argument and is
+// also part of the cluster. Stats are kept per host name, so a second connection
+// would only add load and mix two streams. The first entry wins.
+func uniqueHosts(hosts []string) []string {
+	seen := make(map[string]bool, len(hosts))
+	out := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		if name := collector.HostName(h); !seen[name] {
+			seen[name] = true
+			out = append(out, h)
+		}
 	}
-	return host != "localhost" && host != "127.0.0.1"
+	return out
 }

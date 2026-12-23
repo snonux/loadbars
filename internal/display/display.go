@@ -24,6 +24,11 @@ const smoothFactor = 0.12
 // used by the f/v hotkeys to cycle through link scale values.
 var linkScales = []string{"mbit", "10mbit", "100mbit", "gbit", "10gbit"}
 
+const (
+	loadPeakFloor = 2.0       // lowest auto-scale full height of load bars
+	diskPeakFloor = 1048576.0 // lowest auto-scale full height of disk bars: 1 MB/s
+)
+
 type displayFlags struct {
 	showAvgLine    bool
 	showIOAvgLine  bool
@@ -41,10 +46,12 @@ type smoothState struct {
 	smoothedCPU  map[string]*[10]float64
 	smoothedMem  map[string]*struct{ ramUsed, swapUsed float64 }
 	smoothedNet  map[string]*struct{ rxPct, txPct float64 }
-	prevNet      map[string]stats.NetStamp // aggregated (summed) previous net stamp per host
+	prevNet      map[string]map[string]stats.NetStamp // last net sample seen per host
 	peakHistory  map[string][]float64
-	prevDisk     map[string]stats.DiskStamp
+	prevDisk     map[string]map[string]stats.DiskStamp // last disk sample seen per disk bar
 	smoothedDisk map[string]*struct{ readPct, writePct float64 }
+	netRates     map[string]netRate  // rates of the last sample, which the net bars glide to
+	diskRates    map[string]diskRate // rates of the last sample, which the disk bars glide to
 }
 
 type peakState struct {
@@ -64,19 +71,20 @@ type runState struct {
 	smoothState
 	peakState
 	mouseState
-	winW int32
-	winH int32
+	winW   int32
+	winH   int32
+	layout layoutCache
 }
 
 // newRunState builds initial run state from config.
 // When cfg.LoadMax > 0 the load bar uses a fixed scale; otherwise it
 // starts at the auto-scale floor of 2.0 and tracks the live maximum.
 func newRunState(cfg *config.Config, winW, winH int32) *runState {
-	initLoadPeak := 2.0
+	initLoadPeak := loadPeakFloor
 	if cfg.LoadMax > 0 {
 		initLoadPeak = cfg.LoadMax
 	}
-	initDiskPeak := 1048576.0 // 1 MB/s floor for auto-scale
+	initDiskPeak := diskPeakFloor
 	if cfg.DiskMax > 0 {
 		initDiskPeak = cfg.DiskMax
 	}
@@ -97,10 +105,12 @@ func newRunState(cfg *config.Config, winW, winH int32) *runState {
 			smoothedCPU:  make(map[string]*[10]float64),
 			smoothedMem:  make(map[string]*struct{ ramUsed, swapUsed float64 }),
 			smoothedNet:  make(map[string]*struct{ rxPct, txPct float64 }),
-			prevNet:      make(map[string]stats.NetStamp),
+			prevNet:      make(map[string]map[string]stats.NetStamp),
 			peakHistory:  make(map[string][]float64),
-			prevDisk:     make(map[string]stats.DiskStamp),
+			prevDisk:     make(map[string]map[string]stats.DiskStamp),
 			smoothedDisk: make(map[string]*struct{ readPct, writePct float64 }),
+			netRates:     make(map[string]netRate),
+			diskRates:    make(map[string]diskRate),
 		},
 		peakState: peakState{
 			loadPeak: initLoadPeak,
@@ -158,7 +168,6 @@ func Run(ctx context.Context, cfg *config.Config, src stats.Source) error {
 		}
 		drawFrame(renderer, src, cfg, state)
 		renderer.Present()
-		sdl.Delay(10)
 		<-ticker.C
 	}
 }
@@ -198,7 +207,6 @@ func handleEvents(window *sdl.Window, cfg *config.Config, state *runState) bool 
 	return false
 }
 
-// handleKey handles one key press; returns true to quit.
 // handleKey handles one key press; returns true to quit.
 // It delegates to focused helpers for toggle, adjust/save, and resize keys.
 func handleKey(sym sdl.Keycode, window *sdl.Window, cfg *config.Config, state *runState) bool {
@@ -282,7 +290,7 @@ func toggleLoad(state *runState) {
 
 func resetAutoScalePeaks(cfg *config.Config, state *runState) {
 	if cfg.LoadMax == 0 {
-		state.loadPeak = 2.0
+		state.loadPeak = loadPeakFloor
 		fmt.Println("==> Load peak reset to auto-scale floor (2.0)")
 	} else {
 		fmt.Println("==> Load peak reset ignored (fixed loadmax =", cfg.LoadMax, ")")
@@ -291,8 +299,7 @@ func resetAutoScalePeaks(cfg *config.Config, state *runState) {
 		return
 	}
 	if cfg.DiskMax == 0 {
-		const diskPeakFloorBps = 1048576.0 // 1 MB/s, same as in updateDiskPeak
-		state.diskPeak = diskPeakFloorBps
+		state.diskPeak = diskPeakFloor
 		fmt.Println("==> Disk peak reset to auto-scale floor (1 MB/s)")
 		return
 	}
@@ -422,32 +429,49 @@ func barRect(winW, winH int32, numBars, maxPerRow, barIndex int) (x, y, w, h int
 	return bx, rowY, bw, rowH
 }
 
-// drawFrame updates state from snapshot, clears if layout changed, and draws all bars.
-// When showAvgLine/showIOAvgLine are enabled, global average lines are drawn on top.
+// drawFrame updates state from the current snapshot and draws everything: all bars, then
+// separators, global average lines and the tooltip on top.
 func drawFrame(renderer *sdl.Renderer, src stats.Source, cfg *config.Config, state *runState) {
 	snap := src.Snapshot()
-	numBars := countBars(snap, state.cpuMode, state.showMem, state.showNet, state.showLoad, state.diskMode)
+	bars := currentBars(snap, cfg, state)
 	// Always clear the entire window before drawing. SDL2 uses double-buffering,
 	// so skipping clear leaves stale content in the back buffer.
 	renderer.SetDrawColor(0, 0, 0, 255)
 	renderer.Clear()
+	// Update the global peaks before drawing so bar scales are current.
 	if state.showLoad {
-		// Update the global load peak before drawing so bar scale is current.
 		updateLoadPeak(snap, state, cfg.LoadMax)
 	}
 	if state.diskMode != constants.DiskModeOff {
-		// Update the global disk peak before drawing so bar scale is current.
-		updateDiskPeak(snap, state, cfg.DiskMax)
+		updateDiskRates(snap, bars, state)
+		updateDiskPeak(bars, state, cfg.DiskMax)
 	}
-	drawBars(renderer, snap, cfg, state, numBars)
-	if state.showAvgLine {
-		drawGlobalAvgLine(renderer, snap, state, numBars, cfg.MaxBarsPerRow)
+
+	p := &painter{renderer: renderer}
+	hovered := hoveredBar(bars, state)
+	for i := range bars {
+		bar := &bars[i]
+		p.invert = hovered != nil && bar.host == hovered.host
+		drawBar(p, snap[bar.host], bar, cfg, state)
 	}
-	if state.showIOAvgLine {
-		drawGlobalIOAvgLine(renderer, snap, state, numBars, cfg.MaxBarsPerRow)
+	p.invert = false
+	if state.showSeparators {
+		drawSeparators(p, bars)
 	}
-	// Draw mouse-over tooltip and host highlight inversion on top of all bars
-	drawOverlay(renderer, snap, cfg, state)
+	// The average lines summarise the CPU bars, so they are hidden along with them.
+	if state.cpuMode != constants.CPUModeOff {
+		numRows := countRows(len(bars), cfg.MaxBarsPerRow)
+		if state.showAvgLine {
+			drawGlobalAvgLine(p, snap, state, numRows)
+		}
+		if state.showIOAvgLine {
+			drawGlobalIOAvgLine(p, snap, state, numRows)
+		}
+	}
+	if hovered != nil {
+		lines := tooltipLines(hovered, snap, cfg, state)
+		drawTooltip(renderer, lines, state.mouseX, state.mouseY, state.winW, state.winH)
+	}
 }
 
 // countBars returns the total number of bars to display. The total is computed
@@ -456,8 +480,8 @@ func drawFrame(renderer *sdl.Renderer, src stats.Source, cfg *config.Config, sta
 // are all included).
 func countBars(snap map[string]*stats.HostStats, cpuMode int, showMem, showNet, showLoad bool, diskMode int) int {
 	n := 0
-	for _, host := range sortedHosts(snap) {
-		if h := snap[host]; h != nil {
+	for _, h := range snap {
+		if h != nil {
 			n += len(sortedCPUNames(h.CPU, cpuMode))
 			if showMem {
 				n++
@@ -478,30 +502,43 @@ func countBars(snap map[string]*stats.HostStats, cpuMode int, showMem, showNet, 
 	return n
 }
 
-// drawBars draws CPU, memory, and network bars for all hosts in snap.
-// Bars wrap into multiple rows when cfg.MaxBarsPerRow is set.
-func drawBars(renderer *sdl.Renderer, snap map[string]*stats.HostStats, cfg *config.Config, state *runState, numBars int) {
-	bars := buildBarMap(snap, cfg, state)
-	// Track separator rects (position + row height) for drawing after all bars
-	type sepRect struct{ x, y, h int32 }
-	var separators []sepRect
-	prevHost := ""
-	for i := range bars {
-		bar := bars[i]
-		h := snap[bar.host]
+// drawSeparators draws a 1px red vertical line (same color as CPU steal) where the bars
+// of the next host begin.
+func drawSeparators(p *painter, bars []barDescriptor) {
+	for i := 1; i < len(bars); i++ {
+		if r := bars[i].rect; bars[i].host != bars[i-1].host {
+			p.fill(constants.Red, r.X, r.Y, 1, r.H)
+		}
+	}
+}
+
+// meanCPU returns the mean of value over the smoothed aggregate CPU percentages of all
+// hosts; ok is false if there are none yet.
+func meanCPU(snap map[string]*stats.HostStats, state *runState, value func(*[10]float64) float64) (mean float64, ok bool) {
+	var total float64
+	var hosts int
+	for host, h := range snap {
 		if h == nil {
 			continue
 		}
-		if state.showSeparators && prevHost != "" && bar.host != prevHost {
-			separators = append(separators, sepRect{bar.rect.X, bar.rect.Y, bar.rect.H})
+		if s := state.smoothedCPU[cpuKey(host, "cpu")]; s != nil {
+			total += value(s)
+			hosts++
 		}
-		drawBar(renderer, h, bar, cfg, state)
-		prevHost = bar.host
 	}
-	// Draw 1px red vertical separators on top of all bars (same color as CPU steal)
-	for _, sep := range separators {
-		renderer.SetDrawColor(constants.Red.R, constants.Red.G, constants.Red.B, 255)
-		renderer.FillRect(&sdl.Rect{X: sep.x, Y: sep.y, W: 1, H: sep.h})
+	if hosts == 0 {
+		return 0, false
+	}
+	return total / float64(hosts), true
+}
+
+// drawRowLines draws a 1px horizontal line across every row of bars, offset(rowH) pixels
+// below the top of the row (kept within the row).
+func drawRowLines(p *painter, color constants.RGB, state *runState, numRows int, offset func(rowH int32) int32) {
+	for row := 0; row < numRows; row++ {
+		rowY := (state.winH * int32(row)) / int32(numRows)
+		rowH := (state.winH*int32(row+1))/int32(numRows) - rowY
+		p.fill(color, 0, rowY+max(min(offset(rowH), rowH-1), 0), state.winW, 1)
 	}
 }
 
@@ -509,89 +546,33 @@ func drawBars(renderer *sdl.Renderer, snap map[string]*stats.HostStats, cfg *con
 // corresponding to the mean CPU usage across all hosts. When bars are
 // split into multiple rows, one line is drawn per row at the correct
 // proportional position within that row.
-func drawGlobalAvgLine(renderer *sdl.Renderer, snap map[string]*stats.HostStats, state *runState, numBars, maxPerRow int) {
-	var totalUsage float64
-	var hostCount int
-	for _, host := range sortedHosts(snap) {
-		h := snap[host]
-		if h == nil {
-			continue
-		}
-		key := host + ";cpu"
-		s := state.smoothedCPU[key]
-		if s == nil {
-			continue
-		}
-		// Sum all segments except idle (index 3) to get total CPU usage
+func drawGlobalAvgLine(p *painter, snap map[string]*stats.HostStats, state *runState, numRows int) {
+	avgPct, ok := meanCPU(snap, state, func(s *[10]float64) float64 {
+		// Sum all segments except idle to get total CPU usage
 		var usage float64
-		for i := 0; i < 10; i++ {
-			if i != 3 {
-				usage += (*s)[i]
+		for i, pct := range s {
+			if i != cpuIdle {
+				usage += pct
 			}
 		}
-		totalUsage += usage
-		hostCount++
-	}
-	if hostCount == 0 {
-		return
-	}
-	avgPct := totalUsage / float64(hostCount)
-	renderer.SetDrawColor(constants.Red.R, constants.Red.G, constants.Red.B, 255)
-	// Draw one line per row, positioned proportionally within each row's height
-	numRows := countRows(numBars, maxPerRow)
-	for row := 0; row < numRows; row++ {
-		rowY := (state.winH * int32(row)) / int32(numRows)
-		rowH := (state.winH*int32(row+1))/int32(numRows) - rowY
-		lineY := rowY + rowH - int32(avgPct*float64(rowH)/100)
-		if lineY < rowY {
-			lineY = rowY
-		}
-		if lineY >= rowY+rowH {
-			lineY = rowY + rowH - 1
-		}
-		renderer.FillRect(&sdl.Rect{X: 0, Y: lineY, W: state.winW, H: 1})
+		return usage
+	})
+	if ok {
+		drawRowLines(p, constants.Red, state, numRows, func(rowH int32) int32 {
+			return rowH - int32(avgPct*float64(rowH)/100)
+		})
 	}
 }
 
-// drawGlobalIOAvgLine draws a 1px pink horizontal line from the top of the window
-// at the Y position corresponding to the mean I/O overhead (iowait + IRQ + softIRQ,
-// indices 4, 5, 6 in the smoothed CPU array) across all hosts. When bars are split
-// into multiple rows, one line is drawn per row.
-func drawGlobalIOAvgLine(renderer *sdl.Renderer, snap map[string]*stats.HostStats, state *runState, numBars, maxPerRow int) {
-	var totalIO float64
-	var hostCount int
-	for _, host := range sortedHosts(snap) {
-		h := snap[host]
-		if h == nil {
-			continue
-		}
-		key := host + ";cpu"
-		s := state.smoothedCPU[key]
-		if s == nil {
-			continue
-		}
-		// Sum iowait (4) + IRQ (5) + softIRQ (6) for I/O overhead
-		totalIO += (*s)[4] + (*s)[5] + (*s)[6]
-		hostCount++
-	}
-	if hostCount == 0 {
-		return
-	}
-	avgPct := totalIO / float64(hostCount)
-	renderer.SetDrawColor(constants.Pink.R, constants.Pink.G, constants.Pink.B, 255)
-	// Draw one line per row, positioned proportionally from the top of each row
-	numRows := countRows(numBars, maxPerRow)
-	for row := 0; row < numRows; row++ {
-		rowY := (state.winH * int32(row)) / int32(numRows)
-		rowH := (state.winH*int32(row+1))/int32(numRows) - rowY
-		lineY := rowY + int32(avgPct*float64(rowH)/100)
-		if lineY < rowY {
-			lineY = rowY
-		}
-		if lineY >= rowY+rowH {
-			lineY = rowY + rowH - 1
-		}
-		renderer.FillRect(&sdl.Rect{X: 0, Y: lineY, W: state.winW, H: 1})
+// drawGlobalIOAvgLine draws a 1px pink horizontal line, measured from the top,
+// at the Y position corresponding to the mean I/O overhead (iowait + IRQ + softIRQ)
+// across all hosts. When bars are split into multiple rows, one line is drawn per row.
+func drawGlobalIOAvgLine(p *painter, snap map[string]*stats.HostStats, state *runState, numRows int) {
+	avgPct, ok := meanCPU(snap, state, func(s *[10]float64) float64 { return s[4] + s[5] + s[6] })
+	if ok {
+		drawRowLines(p, constants.Pink, state, numRows, func(rowH int32) int32 {
+			return int32(avgPct * float64(rowH) / 100)
+		})
 	}
 }
 
@@ -602,53 +583,45 @@ func countRows(numBars, maxPerRow int) int {
 	return 1
 }
 
-func drawBar(renderer *sdl.Renderer, h *stats.HostStats, bar barDescriptor, cfg *config.Config, state *runState) {
-	x, y, barW, barH := bar.rect.X, bar.rect.Y, bar.rect.W, bar.rect.H
+func drawBar(p *painter, h *stats.HostStats, bar *barDescriptor, cfg *config.Config, state *runState) {
 	switch bar.kind {
 	case barCPU:
-		key := bar.host + ";" + bar.cpuName
-		cur := h.CPU[bar.cpuName]
-		prev := state.prevCPU[key]
-		state.prevCPU[key] = cur
-		target, ok := cpuBarTargetPcts(cur, prev)
-		s := state.smoothedCPU[key]
-		if s == nil {
-			s = &[10]float64{}
-			state.smoothedCPU[key] = s
-			if ok {
-				*s = target
-			}
-		} else if ok {
-			for i := 0; i < 10; i++ {
-				(*s)[i] += (target[i] - (*s)[i]) * smoothFactor
-			}
-			normalizePcts(s)
-		}
-		peakPct := peakPctForBar(state, key, cfg.CPUAverage, s)
-		drawCPUBarFromPcts(renderer, s, barW, x, y, barH, state.extended, peakPct)
+		s := smoothCPU(h.CPU[bar.cpuName], bar.key, state)
+		peakPct := peakPctForBar(state, bar.key, cfg.CPUAverage, s)
+		drawCPUBarFromPcts(p, s, bar.rect, state.extended, peakPct)
 	case barMem:
-		if state.smoothedMem[bar.host] == nil {
-			state.smoothedMem[bar.host] = &struct{ ramUsed, swapUsed float64 }{}
+		if state.smoothedMem[bar.key] == nil {
+			state.smoothedMem[bar.key] = &struct{ ramUsed, swapUsed float64 }{}
 		}
-		drawMemBarSmoothed(renderer, h, state.smoothedMem[bar.host], smoothFactor, barW, x, y, barH)
+		drawMemBarSmoothed(p, h, state.smoothedMem[bar.key], smoothFactor, bar.rect)
 	case barNet:
-		if state.smoothedNet[bar.host] == nil {
-			state.smoothedNet[bar.host] = &struct{ rxPct, txPct float64 }{}
-		}
-		state.prevNet[bar.host] = drawNetBarSmoothed(renderer, h, cfg, state.smoothedNet[bar.host], state.prevNet[bar.host], smoothFactor, barW, x, y, barH)
+		drawNetBar(p, h, cfg, state, bar.key, smoothFactor, bar.rect)
 	case barLoad:
-		drawLoadAvgBar(renderer, h, state.loadPeak, barW, x, y, barH)
+		drawLoadAvgBar(p, h, state.loadPeak, bar.rect)
 	case barDisk:
-		key := bar.host + ";disk;" + bar.diskName
-		cur := h.Disk[bar.diskName]
-		if bar.diskName == "all" {
-			cur = sumAllDisks(h.Disk)
-		}
-		if state.smoothedDisk[key] == nil {
-			state.smoothedDisk[key] = &struct{ readPct, writePct float64 }{}
-		}
-		state.prevDisk[key] = drawDiskBarSmoothed(renderer, cur, state, state.smoothedDisk[key], state.prevDisk[key], smoothFactor, barW, x, y, barH, state.extended)
+		drawDiskBar(p, state, bar.key, smoothFactor, bar.rect)
 	}
+}
+
+// smoothCPU blends the usage since the previous sample into the smoothed percentages of
+// a CPU bar and returns them.
+func smoothCPU(cur stats.CPULine, key string, state *runState) *[10]float64 {
+	target, ok := cpuBarTargetPcts(cur, state.prevCPU[key])
+	state.prevCPU[key] = cur
+	s := state.smoothedCPU[key]
+	if s == nil {
+		s = &[10]float64{}
+		state.smoothedCPU[key] = s
+		if ok {
+			*s = target
+		}
+	} else if ok {
+		for i := range s {
+			s[i] += (target[i] - s[i]) * smoothFactor
+		}
+		normalizePcts(s)
+	}
+	return s
 }
 
 func sortedHosts(snap map[string]*stats.HostStats) []string {
@@ -688,6 +661,12 @@ func scaleLinkDown(cfg *config.Config) {
 // Defaults to 3 (gbit) if the value is not recognized.
 func linkScaleIndex(netLink string) int {
 	s := strings.ToLower(strings.TrimSpace(netLink))
+	switch s { // other accepted names, see netLinkBytesPerSec
+	case "1mbit":
+		s = "mbit"
+	case "1gbit":
+		s = "gbit"
+	}
 	for i, v := range linkScales {
 		if s == v {
 			return i
@@ -706,10 +685,7 @@ func updateLoadPeak(snap map[string]*stats.HostStats, state *runState, loadMax f
 		state.loadPeak = loadMax // fixed scale: override every frame, skip auto logic
 		return
 	}
-	state.loadPeak *= 0.9999 // slow per-frame decay toward idle baseline
-	if state.loadPeak < 2.0 {
-		state.loadPeak = 2.0
-	}
+	state.loadPeak = max(state.loadPeak*0.9999, loadPeakFloor) // slow per-frame decay toward idle baseline
 	for _, h := range snap {
 		if h == nil {
 			continue
@@ -729,10 +705,8 @@ func updateLoadPeak(snap map[string]*stats.HostStats, state *runState, loadMax f
 // 15-min average, giving a visual indication of load trend direction:
 // when load is rising the reference lines appear inside the fill;
 // when load is falling they hang below it.
-func drawLoadAvgBar(renderer *sdl.Renderer, h *stats.HostStats, loadPeak float64, barW int32, x, y, barH int32) {
-	// Clear this slot to black before drawing.
-	renderer.SetDrawColor(constants.Black.R, constants.Black.G, constants.Black.B, 255)
-	renderer.FillRect(&sdl.Rect{X: x, Y: y, W: barW, H: barH})
+func drawLoadAvgBar(p *painter, h *stats.HostStats, loadPeak float64, r sdl.Rect) {
+	p.background(constants.Black, r)
 
 	// Load averages are already kernel-computed time averages; no further smoothing needed.
 	l1, err1 := strconv.ParseFloat(strings.TrimSpace(h.LoadAvg1), 64)
@@ -741,35 +715,17 @@ func drawLoadAvgBar(renderer *sdl.Renderer, h *stats.HostStats, loadPeak float64
 	if err1 != nil || err5 != nil || err15 != nil {
 		return // no valid data yet
 	}
-
-	clamp := func(v, lo, hi float64) float64 {
-		if v < lo {
-			return lo
-		}
-		if v > hi {
-			return hi
-		}
-		return v
+	height := func(load float64) int32 {
+		return int32(min(max(load/loadPeak, 0), 1) * float64(r.H))
 	}
 
 	// Teal fill from top downward for 1-min load.
-	l1H := int32(clamp(l1/loadPeak, 0, 1) * float64(barH))
-	if l1H > 0 {
-		renderer.SetDrawColor(constants.Teal.R, constants.Teal.G, constants.Teal.B, 255)
-		renderer.FillRect(&sdl.Rect{X: x, Y: y, W: barW, H: l1H})
+	p.fill(constants.Teal, r.X, r.Y, r.W, height(l1))
+	// Yellow 1px line for 5-min average, white for 15-min average.
+	if y := height(l5); y < r.H {
+		p.fill(constants.Yellow, r.X, r.Y+y, r.W, 1)
 	}
-
-	// Yellow 1px line for 5-min average.
-	l5Y := y + int32(clamp(l5/loadPeak, 0, 1)*float64(barH))
-	if l5Y < y+barH {
-		renderer.SetDrawColor(constants.Yellow.R, constants.Yellow.G, constants.Yellow.B, 255)
-		renderer.DrawLine(x, l5Y, x+barW-1, l5Y)
-	}
-
-	// White 1px line for 15-min average.
-	l15Y := y + int32(clamp(l15/loadPeak, 0, 1)*float64(barH))
-	if l15Y < y+barH {
-		renderer.SetDrawColor(constants.White.R, constants.White.G, constants.White.B, 255)
-		renderer.DrawLine(x, l15Y, x+barW-1, l15Y)
+	if y := height(l15); y < r.H {
+		p.fill(constants.White, r.X, r.Y+y, r.W, 1)
 	}
 }

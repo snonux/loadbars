@@ -109,7 +109,11 @@ func GetClusterHosts(cluster string) ([]string, error) {
 // GetClusterHostsFromFile resolves a cluster from a clusters file (for testing or custom path).
 // Supports recursive cluster references with cycle detection.
 func GetClusterHostsFromFile(cluster, path string) ([]string, error) {
-	return getClusterHostsRec(cluster, path, 1, nil)
+	clusters, err := readClusters(path)
+	if err != nil {
+		return nil, err
+	}
+	return clusterHosts(clusters, cluster, path, 1, make(map[string]bool))
 }
 
 func (c *Config) parseReader(f *os.File) error {
@@ -284,43 +288,37 @@ func parseBool(s string) bool {
 	return s == "1" || s == "true" || s == "yes"
 }
 
-func getClusterHostsRec(cluster, path string, depth int, seen map[string]bool) ([]string, error) {
+// readClusters parses a clusters file into cluster name -> members. If a name is
+// defined more than once, the first definition counts.
+func readClusters(path string) (map[string][]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	clusters := make(map[string][]string)
+	for line := range strings.Lines(string(data)) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
+			continue
+		}
+		if _, ok := clusters[fields[0]]; !ok {
+			clusters[fields[0]] = fields[1:]
+		}
+	}
+	return clusters, nil
+}
+
+// clusterHosts expands cluster recursively. A name without members is a host.
+// seen holds the clusters that are being expanded, to detect cycles.
+func clusterHosts(clusters map[string][]string, cluster, path string, depth int, seen map[string]bool) ([]string, error) {
 	if depth > constants.CSSHMaxRecursion {
 		return nil, fmt.Errorf("cluster recursion limit reached in %s (possible cycle)", path)
-	}
-	if seen == nil {
-		seen = make(map[string]bool)
 	}
 	if seen[cluster] {
 		return nil, fmt.Errorf("cluster cycle detected: %s", cluster)
 	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", path, err)
-	}
-	defer f.Close()
-
-	var line string
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		ln := strings.TrimSpace(scanner.Text())
-		if ln == "" || strings.HasPrefix(ln, "#") {
-			continue
-		}
-		fields := strings.Fields(ln)
-		if len(fields) >= 1 && fields[0] == cluster {
-			if len(fields) > 1 {
-				line = strings.Join(fields[1:], " ")
-			}
-			break
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-
-	if line == "" {
+	members := clusters[cluster]
+	if len(members) == 0 {
 		return []string{cluster}, nil
 	}
 
@@ -328,8 +326,8 @@ func getClusterHostsRec(cluster, path string, depth int, seen map[string]bool) (
 	defer delete(seen, cluster)
 
 	var out []string
-	for _, part := range strings.Fields(line) {
-		hosts, err := getClusterHostsRec(part, path, depth+1, seen)
+	for _, member := range members {
+		hosts, err := clusterHosts(clusters, member, path, depth+1, seen)
 		if err != nil {
 			return nil, err
 		}

@@ -1,25 +1,36 @@
 package collector
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"git.buetow.org/loadbars/internal/config"
+	"git.buetow.org/loadbars/internal/stats"
 )
 
+// stallTimeout is how long a remote host may stay silent, once it has sent data,
+// before its connection is considered dead. CPU samples normally arrive every 0.14s.
+const stallTimeout = 30 * time.Second
+
+// exitGrace is how long a command may take to exit after closing its output, and
+// how long its other pipes may stay open after it has exited.
+const exitGrace = 5 * time.Second
+
 // StatsStore is the interface for receiving parsed stats (implemented by app).
+// Every call hands over one complete section. The maps belong to the store
+// afterwards and are not modified by the collector anymore.
 type StatsStore interface {
-	SetLoadAvg(host, load1, load5, load15 string)
-	SetCPU(host, name string, line CPULine)
-	SetMem(host, key string, value int64)
-	SetNet(host, iface string, net NetLine, stamp float64)
-	SetDisk(host, device string, disk DiskLine, stamp float64)
+	SetLoadAvg(host string, load LoadAvg)
+	SetCPU(host string, cpu map[string]CPULine)
+	SetMem(host string, mem map[string]int64)
+	SetNet(host string, net map[string]stats.NetStamp)
+	SetDisk(host string, disk map[string]stats.DiskStamp)
 }
 
 // Run starts a collector for one host: runs the embedded remote script (local or over SSH)
@@ -27,147 +38,129 @@ type StatsStore interface {
 // It runs until ctx is cancelled or the command exits.
 func Run(ctx context.Context, host string, cfg *config.Config, store StatsStore) error {
 	hostKey, user := splitHostUser(host)
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	// Select script: only Linux is supported for local monitoring.
-	scriptBytes := LinuxScript
-	if isLocal(hostKey) {
-		scriptBytes = getLocalScript()
-		if scriptBytes == nil {
-			return fmt.Errorf("%s: local stats gathering requires Linux with /proc filesystem", hostKey)
-		}
+	if !isLocal(hostKey) {
+		cmd := exec.CommandContext(cmdCtx, "ssh", sshArgs(hostKey, user, cfg.SSHOpts)...)
+		return runCommand(ctx, cancel, cmd, hostKey, store, stallTimeout)
 	}
-
-	var (
-		scanner *bufio.Scanner
-		cmd     *exec.Cmd
-		err     error
-	)
-	if isLocal(hostKey) {
-		scanner, cmd, err = startLocalScanner(ctx, scriptBytes)
-	} else {
-		scanner, cmd, err = startRemoteScanner(ctx, hostKey, user, scriptBytes, cfg)
+	// Only Linux is supported for local monitoring.
+	if st, err := os.Stat("/proc"); err != nil || !st.IsDir() {
+		return fmt.Errorf("%s: local stats gathering requires Linux with /proc filesystem", hostKey)
 	}
-	if err != nil {
-		return fmt.Errorf("%s: %w", hostKey, err)
-	}
-	defer cmd.Wait()
-
-	return parseCollectorStream(ctx, scanner, hostKey, store)
+	return runCommand(ctx, cancel, exec.CommandContext(cmdCtx, "bash", "-s"), hostKey, store, 0)
 }
 
-// startLocalScanner spawns "bash -s" with scriptBytes on stdin and returns a scanner
-// over its stdout along with the Cmd for deferred Wait.
-func startLocalScanner(ctx context.Context, scriptBytes []byte) (*bufio.Scanner, *exec.Cmd, error) {
-	cmd := exec.CommandContext(ctx, "bash", "-s")
-	cmd.Stdin = bytes.NewReader(scriptBytes)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, nil, err
-	}
-	return bufio.NewScanner(stdout), cmd, nil
-}
-
-// startRemoteScanner spawns "ssh host bash -s" with scriptBytes on stdin and returns
-// a scanner over its stdout along with the Cmd for deferred Wait.
-func startRemoteScanner(ctx context.Context, hostKey, user string, scriptBytes []byte, cfg *config.Config) (*bufio.Scanner, *exec.Cmd, error) {
+// sshArgs builds the ssh command line that runs the script from stdin on hostKey.
+func sshArgs(hostKey, user, sshOpts string) []string {
 	args := []string{"-o", "StrictHostKeyChecking=no"}
-	if cfg.SSHOpts != "" {
-		args = append(args, strings.Fields(cfg.SSHOpts)...)
-	}
+	args = append(args, strings.Fields(sshOpts)...)
 	if user != "" {
 		args = append(args, "-l", user)
 	}
-	args = append(args, hostKey, "bash -s")
-	cmd := exec.CommandContext(ctx, "ssh", args...)
-	cmd.Stdin = bytes.NewReader(scriptBytes)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, nil, err
-	}
-	return bufio.NewScanner(stdout), cmd, nil
+	return append(args, hostKey, "bash -s")
 }
 
-// parseCollectorStream reads lines from scanner and dispatches parsed stats to store.
-// Always collects all CPU lines (cpu, cpu0, cpu1, ...) so display can toggle per-core
-// view with key 1 without a reconnect.
-func parseCollectorStream(ctx context.Context, scanner *bufio.Scanner, hostKey string, store StatsStore) error {
-	mode := ""
-	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "M ") {
-			mode = line
-			continue
-		}
-		dispatchCollectorLine(mode, line, hostKey, store)
+// runCommand runs cmd with the embedded script on stdin and parses its output into
+// store until the output ends. kill must cancel the context cmd was created with.
+// With stall > 0, a command that sent data before is killed after being silent for
+// that long.
+func runCommand(ctx context.Context, kill context.CancelFunc, cmd *exec.Cmd, hostKey string, store StatsStore, stall time.Duration) error {
+	stderr := &tailBuffer{}
+	cmd.Stdin = bytes.NewReader(LinuxScript)
+	cmd.Stderr = stderr
+	cmd.WaitDelay = exitGrace // e.g. an ssh ControlMaster keeps stderr open forever
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("%s: %w", hostKey, err)
 	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("%s: read: %w", hostKey, err)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("%s: %w", hostKey, err)
+	}
+
+	onSection := func() {}
+	var stalled atomic.Bool
+	if stall > 0 {
+		watchdog := time.AfterFunc(stall, func() {
+			stalled.Store(true)
+			kill()
+		})
+		watchdog.Stop() // armed by the first section: logging in may take a while
+		defer watchdog.Stop()
+		onSection = func() { watchdog.Reset(stall) }
+	}
+
+	readErr := parseStream(stdout, hostKey, store, onSection)
+	if readErr != nil {
+		kill() // nobody reads the output anymore, so the command would block forever
+	}
+	graceTimer := time.AfterFunc(exitGrace, kill)
+	defer graceTimer.Stop()
+	waitErr := cmd.Wait()
+
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case stalled.Load():
+		return fmt.Errorf("%s: no data for %v", hostKey, stall)
+	case readErr != nil:
+		return fmt.Errorf("%s: read: %w", hostKey, readErr)
+	case waitErr != nil:
+		if msg := stderr.lastLine(); msg != "" {
+			return fmt.Errorf("%s: %s (%w)", hostKey, msg, waitErr)
+		}
+		return fmt.Errorf("%s: %w", hostKey, waitErr)
 	}
 	return nil
 }
 
-// dispatchCollectorLine routes one parsed line to the appropriate store setter
-// based on the current protocol mode marker.
-func dispatchCollectorLine(mode, line, hostKey string, store StatsStore) {
-	switch mode {
-	case ModeLoadAvg:
-		l := ParseLoadAvg(line)
-		store.SetLoadAvg(hostKey, l.Load1, l.Load5, l.Load15)
-	case ModeMemStats:
-		if mem, ok := ParseMemLine(line); ok {
-			store.SetMem(hostKey, mem.Key, mem.Value)
-		}
-	case ModeNetStats:
-		if idx := strings.Index(line, ":"); idx >= 0 {
-			iface := strings.TrimSpace(line[:idx])
-			net, err := ParseNetLine(iface + ":" + line[idx+1:])
-			if err == nil {
-				store.SetNet(hostKey, net.Iface, net, float64(time.Now().UnixNano())/1e9)
-			}
-		}
-	case ModeDiskStats:
-		if d, err := ParseDiskLine(line); err == nil {
-			store.SetDisk(hostKey, d.Device, d, float64(time.Now().UnixNano())/1e9)
-		}
-	case ModeCPUStats:
-		if strings.HasPrefix(line, "cpu") {
-			if cu, err := ParseCPULine(line); err == nil {
-				store.SetCPU(hostKey, cu.Name, cu)
-			}
-		}
+// tailBuffer is an io.Writer that keeps only the end of what is written to it.
+type tailBuffer struct{ buf []byte }
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	const limit = 1024
+	t.buf = append(t.buf, p...)
+	if n := len(t.buf) - limit; n > 0 {
+		t.buf = append(t.buf[:0], t.buf[n:]...)
 	}
+	return len(p), nil
 }
 
-// splitHostUser splits "host:user" into (host, user). If no colon, returns (host, "").
+// lastLine returns the last non-empty line written.
+func (t *tailBuffer) lastLine() string {
+	s := strings.TrimSpace(string(t.buf))
+	return strings.TrimSpace(s[strings.LastIndexByte(s, '\n')+1:])
+}
+
+// IsRemote reports whether host ("host" or "host:user") is monitored over SSH.
+func IsRemote(host string) bool {
+	return !isLocal(HostName(host))
+}
+
+// HostName returns the host part of "host" or "host:user".
+func HostName(host string) string {
+	h, _ := splitHostUser(host)
+	return h
+}
+
+// splitHostUser splits "host:user" into (host, user). Without a user it returns
+// (host, ""). IPv6 addresses contain colons themselves: they are written as they
+// are without a user, and as "[address]:user" with one.
 func splitHostUser(host string) (h, u string) {
-	idx := strings.Index(host, ":")
-	if idx < 0 {
-		return strings.TrimSpace(host), ""
+	host = strings.TrimSpace(host)
+	if strings.HasPrefix(host, "[") {
+		if h, u, ok := strings.Cut(host[1:], "]"); ok {
+			return h, strings.TrimSpace(strings.TrimPrefix(u, ":"))
+		}
 	}
-	return strings.TrimSpace(host[:idx]), strings.TrimSpace(host[idx+1:])
+	if strings.Count(host, ":") > 1 {
+		return host, ""
+	}
+	h, u, _ = strings.Cut(host, ":")
+	return strings.TrimSpace(h), strings.TrimSpace(u)
 }
 
 func isLocal(h string) bool {
 	return h == "localhost" || h == "127.0.0.1"
-}
-
-// getLocalScript returns the appropriate script for the local OS
-func getLocalScript() []byte {
-	// Check if /proc exists (Linux/Unix).
-	if st, err := os.Stat("/proc"); err == nil && st.IsDir() {
-		return LinuxScript
-	}
-	// /proc not found - unsupported OS for local stats gathering
-	return nil
 }

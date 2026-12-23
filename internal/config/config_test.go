@@ -202,6 +202,8 @@ func TestGetClusterHostsFromFile(t *testing.T) {
 		{"missing_returns_cluster", "x y\n", "missing", []string{"missing"}, false},
 		{"recursive", "a b\nb c\nc d\n", "a", []string{"d"}, false},
 		{"cycle", "a b\nb a\n", "a", nil, true},
+		{"nested_twice", "all web db\nweb h1 h2\ndb h3 web\n", "all", []string{"h1", "h2", "h3", "h1", "h2"}, false},
+		{"first_definition_wins", "a h1\na h2\n", "a", []string{"h1"}, false},
 		{"comment_ignored", "# comment\na h1\n", "a", []string{"h1"}, false},
 	}
 	for _, tt := range tests {

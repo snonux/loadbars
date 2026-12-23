@@ -101,3 +101,16 @@ func TestParseArgs_versionAndHelp(t *testing.T) {
 		t.Errorf("--help: opts=%+v err=%v", opts, err)
 	}
 }
+
+func TestNormalizeHost(t *testing.T) {
+	for in, want := range map[string]string{
+		"web01":              "web01",
+		"root@web01":         "web01:root",
+		"bob@corp.com@web01": "web01:bob@corp.com",
+		"root@2001:db8::1":   "[2001:db8::1]:root",
+	} {
+		if got := normalizeHost(in); got != want {
+			t.Errorf("normalizeHost(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

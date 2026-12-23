@@ -10,6 +10,7 @@ import (
 	"github.com/veandco/go-sdl2/sdl"
 )
 
+// netLinkBytesPerSec returns the link speed reference, 1 Gbit/s if it is not valid.
 func netLinkBytesPerSec(cfg *config.Config) int64 {
 	s := strings.ToLower(strings.TrimSpace(cfg.NetLink))
 	switch s {
@@ -26,98 +27,87 @@ func netLinkBytesPerSec(cfg *config.Config) int64 {
 	case "":
 		return int64(constants.BytesGbit)
 	}
-	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
 		return n * int64(constants.BytesMbit)
 	}
 	return int64(constants.BytesGbit)
 }
 
-func sumNonLoNet(h *stats.HostStats) (sum stats.NetStamp, hasIface bool) {
-	if h.Net == nil {
-		return sum, false
-	}
-	for iface, ns := range h.Net {
+// netRate is the throughput between the last two samples of a host in bytes/sec.
+type netRate struct{ rx, tx float64 }
+
+// perSecond returns the rate of a cumulative counter that grew by delta within dt
+// seconds. A counter that went backwards (reboot, device replaced) counts as idle.
+func perSecond(delta int64, dt float64) float64 {
+	return max(float64(delta), 0) / dt
+}
+
+// updateNetRate computes the rate over all interfaces except lo when the collector has
+// delivered a new sample. Samples arrive only every few seconds; in between, the last
+// rate stays valid. Deltas are taken per interface, so that one which appears or
+// disappears (containers, VPNs) does not distort the sum.
+func updateNetRate(cur map[string]stats.NetStamp, key string, state *runState) {
+	prev := state.prevNet[key]
+	var rate netRate
+	var updated bool
+	for iface, c := range cur {
 		if iface == "lo" {
 			continue
 		}
-		hasIface = true
-		sum.B += ns.B
-		sum.Tb += ns.Tb
-		if ns.Stamp > sum.Stamp {
-			sum.Stamp = ns.Stamp
+		p, ok := prev[iface]
+		if ok && c.Stamp <= p.Stamp {
+			return // still the same sample
+		}
+		if ok {
+			dt := c.Stamp - p.Stamp
+			rate.rx += perSecond(c.B-p.B, dt)
+			rate.tx += perSecond(c.Tb-p.Tb, dt)
+			updated = true
 		}
 	}
-	return sum, hasIface
+	if updated {
+		state.netRates[key] = rate
+	}
+	state.prevNet[key] = cur
 }
 
-func drawNetBarSmoothed(renderer *sdl.Renderer, h *stats.HostStats, cfg *config.Config, smoothed *struct{ rxPct, txPct float64 }, prev stats.NetStamp, factor float64, barW int32, x, y, barH int32) stats.NetStamp {
-	renderer.SetDrawColor(constants.Black.R, constants.Black.G, constants.Black.B, 255)
-	renderer.FillRect(&sdl.Rect{X: x, Y: y, W: barW, H: barH})
-	cur, hasIface := sumNonLoNet(h)
-	if !hasIface {
-		renderer.SetDrawColor(constants.Red.R, constants.Red.G, constants.Red.B, 255)
-		renderer.FillRect(&sdl.Rect{X: x, Y: y, W: barW, H: barH})
-		return prev
-	}
-	if cur.Stamp > prev.Stamp && prev.Stamp > 0 {
-		prev = smoothNetUtilization(cur, prev, cfg, smoothed, factor)
-	} else if prev.Stamp == 0 {
-		prev = cur
-	}
-	drawNetHalves(renderer, smoothed, x, y, barW, barH)
-	return prev
+// hasNonLoIface reports whether there is an interface other than lo.
+func hasNonLoIface(net map[string]stats.NetStamp) bool {
+	_, hasLo := net["lo"]
+	return len(net) > 1 || len(net) == 1 && !hasLo
 }
 
-func smoothNetUtilization(cur, prev stats.NetStamp, cfg *config.Config, smoothed *struct{ rxPct, txPct float64 }, factor float64) stats.NetStamp {
-	linkBps := netLinkBytesPerSec(cfg)
-	if linkBps <= 0 {
-		linkBps = int64(constants.BytesGbit)
-	}
-	dt := cur.Stamp - prev.Stamp
-	if dt > 0 {
-		deltaB := cur.B - prev.B
-		deltaTb := cur.Tb - prev.Tb
-		if deltaB < 0 {
-			deltaB = 0
+// drawNetBar draws RX (left half, from the top) and TX (right half, from the bottom)
+// as a share of the link speed, gliding toward the current rate with every frame.
+func drawNetBar(p *painter, h *stats.HostStats, cfg *config.Config, state *runState, key string, factor float64, r sdl.Rect) {
+	if !hasNonLoIface(h.Net) {
+		if h.Net == nil {
+			p.background(constants.Black, r) // no data yet
+		} else {
+			p.background(constants.Red, r)
 		}
-		if deltaTb < 0 {
-			deltaTb = 0
-		}
-		targetRx := 100 * float64(deltaB) / (float64(linkBps) * dt)
-		targetTx := 100 * float64(deltaTb) / (float64(linkBps) * dt)
-		smoothed.rxPct += (targetRx - smoothed.rxPct) * factor
-		smoothed.txPct += (targetTx - smoothed.txPct) * factor
+		return
 	}
-	return cur
-}
+	p.background(constants.Black, r)
+	updateNetRate(h.Net, key, state)
 
-func drawNetHalves(renderer *sdl.Renderer, smoothed *struct{ rxPct, txPct float64 }, x, y, barW, barH int32) {
-	halfW := barW / 2
-	pxPerPct := float64(barH) / 100.0
-	// RX (left half) and TX (right half) never overlap, so each may use the
-	// full bar height; 100% utilisation of the link reference = full height.
-	rxH := int32(smoothed.rxPct * pxPerPct)
-	if rxH > barH {
-		rxH = barH
+	smoothed := state.smoothedNet[key]
+	if smoothed == nil {
+		smoothed = &struct{ rxPct, txPct float64 }{}
+		state.smoothedNet[key] = smoothed
 	}
-	if rxH > 0 {
-		renderer.SetDrawColor(constants.LightGreen.R, constants.LightGreen.G, constants.LightGreen.B, 255)
-		renderer.FillRect(&sdl.Rect{X: x, Y: y, W: halfW, H: rxH})
+	if rate, ok := state.netRates[key]; ok {
+		linkBps := float64(netLinkBytesPerSec(cfg))
+		smoothed.rxPct += (100*rate.rx/linkBps - smoothed.rxPct) * factor
+		smoothed.txPct += (100*rate.tx/linkBps - smoothed.txPct) * factor
 	}
-	if halfW > 0 && barH-rxH > 0 {
-		renderer.SetDrawColor(constants.Black.R, constants.Black.G, constants.Black.B, 255)
-		renderer.FillRect(&sdl.Rect{X: x, Y: y + rxH, W: halfW, H: barH - rxH})
-	}
-	txH := int32(smoothed.txPct * pxPerPct)
-	if txH > barH {
-		txH = barH
-	}
-	if txH > 0 {
-		renderer.SetDrawColor(constants.LightGreen.R, constants.LightGreen.G, constants.LightGreen.B, 255)
-		renderer.FillRect(&sdl.Rect{X: x + halfW, Y: y + barH - txH, W: halfW, H: txH})
-	}
-	if halfW > 0 && (barH-txH) > 0 {
-		renderer.SetDrawColor(constants.Black.R, constants.Black.G, constants.Black.B, 255)
-		renderer.FillRect(&sdl.Rect{X: x + halfW, Y: y, W: halfW, H: barH - txH})
-	}
+
+	halfW := r.W / 2 // the right half gets the extra pixel of an odd width
+	pxPerPct := float64(r.H) / 100.0
+	// RX and TX never overlap, so each may use the full bar height; 100%
+	// utilisation of the link reference = full height.
+	rxH := int32(min(smoothed.rxPct, 100) * pxPerPct)
+	p.fill(constants.LightGreen, r.X, r.Y, halfW, rxH)
+	txH := int32(min(smoothed.txPct, 100) * pxPerPct)
+	p.fill(constants.LightGreen, r.X+halfW, r.Y+r.H-txH, r.W-halfW, txH)
 }

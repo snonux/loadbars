@@ -31,7 +31,7 @@ func TestStringWidth(t *testing.T) {
 	}
 }
 
-func TestDrawChar_RendersPixels(t *testing.T) {
+func TestAppendChar_RendersPixels(t *testing.T) {
 	// Draw the letter 'I' which has a recognizable pattern (center column lit)
 	renderer, surface, err := createTestRenderer(20, 20)
 	if err != nil {
@@ -43,7 +43,7 @@ func TestDrawChar_RendersPixels(t *testing.T) {
 	renderer.SetDrawColor(0, 0, 0, 255)
 	renderer.Clear()
 	renderer.SetDrawColor(255, 255, 255, 255)
-	drawChar(renderer, 'I', 0, 0, 1)
+	renderer.FillRects(appendChar(nil, 'I', 0, 0, 1))
 	renderer.Present()
 
 	// 'I' glyph row 0 = 0x70 = 01110000 → pixels at columns 1,2,3 should be lit
@@ -58,7 +58,7 @@ func TestDrawChar_RendersPixels(t *testing.T) {
 	}
 }
 
-func TestDrawString_MultipleChars(t *testing.T) {
+func TestAppendString_MultipleChars(t *testing.T) {
 	renderer, surface, err := createTestRenderer(40, 10)
 	if err != nil {
 		t.Fatal(err)
@@ -69,13 +69,9 @@ func TestDrawString_MultipleChars(t *testing.T) {
 	renderer.SetDrawColor(0, 0, 0, 255)
 	renderer.Clear()
 	renderer.SetDrawColor(255, 255, 255, 255)
-	totalW := drawString(renderer, "Hi", 0, 0, 1)
+	renderer.FillRects(appendString(nil, "Hi", 0, 0, 1))
 	renderer.Present()
 
-	// "Hi" at scale 1: 2 chars × (5+1) = 12 pixels total advance
-	if totalW != 12 {
-		t.Errorf("drawString returned width %d, want 12", totalW)
-	}
 	// Second character starts at x=6, verify it has some lit pixels
 	// 'i' glyph row 0 = 0x20 = col 2 → pixel at x=6+2=8
 	r, _, _ := getPixelColor(surface, 8, 0)
@@ -409,154 +405,78 @@ func TestDrawTooltip_ClampsToWindow(t *testing.T) {
 	}
 }
 
-// --- invertHostBars test ---
+// --- hover highlight test ---
 
-func TestInvertHostBars_InvertsCorrectHost(t *testing.T) {
-	renderer, surface, err := createTestRenderer(200, 100)
+func TestDrawFrame_InvertsHoveredHost(t *testing.T) {
+	renderer, surface, err := createTestRenderer(800, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer renderer.Destroy()
 	defer surface.Free()
 
-	// Draw a blue bar for host1 (left half) and a green bar for host2 (right half)
-	renderer.SetDrawColor(0, 0, 200, 255)
-	renderer.FillRect(&sdl.Rect{X: 0, Y: 0, W: 100, H: 100})
-	renderer.SetDrawColor(0, 200, 0, 255)
-	renderer.FillRect(&sdl.Rect{X: 100, Y: 0, W: 100, H: 100})
+	prev, cur := makeCPUPair(0, 50, 50)
+	host := &stats.HostStats{CPU: map[string]collector.CPULine{"cpu": cur}}
+	src := &mockSource{data: map[string]*stats.HostStats{"host1": host, "host2": host}}
+	cfg := defaultTestConfig()
+	state := newRunState(cfg, 800, 100)
+	state.prevCPU["host1;cpu"] = prev
+	state.prevCPU["host2;cpu"] = prev
+	state.mouseX, state.mouseY = 390, 5 // on host1, with the tooltip to the right
+	state.mouseLastMove = time.Now()
 
-	bars := []barDescriptor{
-		{host: "host1", kind: barCPU, rect: sdl.Rect{X: 0, Y: 0, W: 100, H: 100}},
-		{host: "host2", kind: barCPU, rect: sdl.Rect{X: 100, Y: 0, W: 100, H: 100}},
-	}
-
-	// Invert host1 only
-	invertHostBars(renderer, bars, "host1")
+	drawFrame(renderer, src, cfg, state)
 	renderer.Present()
 
-	// host1 area: blue (0,0,200) should become inverted (255, 255, 55)
-	r1, g1, b1 := getPixelColor(surface, 50, 50)
-	// host2 area: green (0,200,0) should remain unchanged
-	r2, g2, b2 := getPixelColor(surface, 150, 50)
-
-	// Host1 blue was inverted: R should jump from 0 to ~255
-	if r1 < 200 {
-		t.Errorf("host1 after inversion: expected R>200 (inverted blue), got R=%d (full: %d,%d,%d)", r1, r1, g1, b1)
-	}
-	// Host2 green should stay green (R near 0)
-	if r2 > 50 {
-		t.Errorf("host2 should not be inverted: expected R<50, got R=%d (full: %d,%d,%d)", r2, r2, g2, b2)
-	}
-	_ = g1
-	_ = b1
-	_ = g2
-	_ = b2
+	// host2 is drawn as usual, host1 with every color inverted.
+	assertPixelColor(t, surface, 790, 95, constants.Yellow, 0, "host2 user")
+	assertPixelColor(t, surface, 790, 2, constants.Black, 0, "host2 idle")
+	y := constants.Yellow
+	assertPixelColor(t, surface, 10, 98, constants.RGB{R: 255 - y.R, G: 255 - y.G, B: 255 - y.B}, 0, "host1 user")
+	assertPixelColor(t, surface, 10, 2, constants.White, 0, "host1 idle")
 }
 
-// --- drawOverlay integration test ---
+// --- tooltip visibility ---
 
-func TestDrawOverlay_NoTooltipWhenMouseOffScreen(t *testing.T) {
-	renderer, surface, err := createTestRenderer(100, 100)
-	if err != nil {
-		t.Fatal(err)
+func TestDrawFrame_Tooltip(t *testing.T) {
+	tests := []struct {
+		name        string
+		mouse       int32 // x and y
+		lastMove    time.Time
+		wantTooltip bool
+	}{
+		{"mouse off-screen", -1, time.Now(), false},
+		{"mouse never moved", 50, time.Time{}, false},
+		{"mouse on bar", 50, time.Now(), true},
+		{"mouse idle for too long", 50, time.Now().Add(-4 * time.Second), false},
 	}
-	defer renderer.Destroy()
-	defer surface.Free()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			renderer, surface, err := createTestRenderer(200, 200)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer renderer.Destroy()
+			defer surface.Free()
 
-	snap := map[string]*stats.HostStats{
-		"host1": {CPU: map[string]collector.CPULine{"cpu": {}}},
-	}
-	cfg := defaultTestConfig()
-	state := newRunState(cfg, 100, 100)
-	// mouseX/mouseY default to -1 (off-screen)
+			src := &mockSource{data: map[string]*stats.HostStats{
+				"host1": {CPU: map[string]collector.CPULine{"cpu": {}}},
+			}}
+			cfg := defaultTestConfig()
+			state := newRunState(cfg, 200, 200)
+			state.mouseX, state.mouseY, state.mouseLastMove = tt.mouse, tt.mouse, tt.lastMove
+			state.smoothedCPU["host1;cpu"] = &[10]float64{10, 20, 5, 60, 3, 0, 0, 0, 2, 0}
+			drawFrame(renderer, src, cfg, state)
+			renderer.Present()
 
-	// Draw a solid blue background to detect any overlay changes
-	renderer.SetDrawColor(0, 0, constants.Blue.B, 255)
-	renderer.FillRect(&sdl.Rect{X: 0, Y: 0, W: 100, H: 100})
-
-	drawOverlay(renderer, snap, cfg, state)
-	renderer.Present()
-
-	// Center pixel should still be blue (no inversion or tooltip drawn)
-	r, g, b := getPixelColor(surface, 50, 50)
-	if r > 10 || g > 10 {
-		t.Errorf("expected blue pixel (no overlay) at (50,50), got RGB(%d,%d,%d)", r, g, b)
-	}
-}
-
-func TestDrawOverlay_TooltipWhenMouseOnBar(t *testing.T) {
-	renderer, surface, err := createTestRenderer(200, 200)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer renderer.Destroy()
-	defer surface.Free()
-
-	snap := map[string]*stats.HostStats{
-		"host1": {CPU: map[string]collector.CPULine{"cpu": {}}},
-	}
-	cfg := defaultTestConfig()
-	state := newRunState(cfg, 200, 200)
-	state.mouseX = 50
-	state.mouseY = 50
-	state.mouseLastMove = time.Now() // simulate recent mouse activity
-	state.smoothedCPU["host1;cpu"] = &[10]float64{10, 20, 5, 60, 3, 0, 0, 0, 2, 0}
-
-	// Draw a solid blue background
-	renderer.SetDrawColor(0, 0, 200, 255)
-	renderer.FillRect(&sdl.Rect{X: 0, Y: 0, W: 200, H: 200})
-
-	drawOverlay(renderer, snap, cfg, state)
-	renderer.Present()
-
-	// Tooltip area should have tooltip background or text drawn.
-	// Note: custom blend modes (used for host inversion) may not work with
-	// software renderers, so we only verify the tooltip box was rendered.
-	tx := int32(50 + tooltipOffsetX + 2)
-	ty := int32(50 + tooltipOffsetY + 2)
-	if tx < 200 && ty < 200 {
-		tr, tg, tb := getPixelColor(surface, tx, ty)
-		// Should be tooltip background ~(0x18,0x18,0x18) or text color, not the original blue
-		isOriginalBlue := tr < 10 && tg < 10 && tb > 150
-		if isOriginalBlue {
-			t.Errorf("tooltip pixel at (%d,%d): still original blue RGB(%d,%d,%d), expected tooltip content", tx, ty, tr, tg, tb)
-		}
-	}
-}
-
-// --- mouse idle timeout test ---
-
-func TestDrawOverlay_HiddenAfterIdleTimeout(t *testing.T) {
-	renderer, surface, err := createTestRenderer(200, 200)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer renderer.Destroy()
-	defer surface.Free()
-
-	snap := map[string]*stats.HostStats{
-		"host1": {CPU: map[string]collector.CPULine{"cpu": {}}},
-	}
-	cfg := defaultTestConfig()
-	state := newRunState(cfg, 200, 200)
-	state.mouseX = 50
-	state.mouseY = 50
-	// Set mouseLastMove to 4 seconds ago (beyond the 3s idle timeout)
-	state.mouseLastMove = time.Now().Add(-4 * time.Second)
-	state.smoothedCPU["host1;cpu"] = &[10]float64{10, 20, 5, 60, 3, 0, 0, 0, 2, 0}
-
-	// Draw a solid blue background
-	renderer.SetDrawColor(0, 0, 200, 255)
-	renderer.FillRect(&sdl.Rect{X: 0, Y: 0, W: 200, H: 200})
-
-	drawOverlay(renderer, snap, cfg, state)
-	renderer.Present()
-
-	// Mouse is idle > 3s, so no tooltip or inversion should be drawn.
-	// The pixel should remain the original blue.
-	r, g, b := getPixelColor(surface, 50, 50)
-	if r > 10 || g > 10 {
-		t.Errorf("expected original blue at (50,50) after idle timeout, got RGB(%d,%d,%d)", r, g, b)
+			// Both points are in the idle (black) part of the bar.
+			wantBar, wantBox := constants.Black, constants.Black
+			if tt.wantTooltip {
+				wantBar, wantBox = constants.White, constants.RGB{R: 0x18, G: 0x18, B: 0x18}
+			}
+			assertPixelColor(t, surface, 50, 50, wantBar, 0, "bar")
+			assertPixelColor(t, surface, 50+tooltipOffsetX+2, 50+tooltipOffsetY+2, wantBox, 0, "tooltip box")
+		})
 	}
 }
 

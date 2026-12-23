@@ -23,7 +23,7 @@ Remote hosts do not need Go: the client embeds the remote script in the binary a
 cmd/loadbars/          # Entry point: flags, config load, app.Run()
 internal/
   app/                 # App lifecycle, store, wires collector + display
-  collector/           # Runs embedded script (local or ssh via bash -s), parses M LOADAVG / M MEMSTATS / M NETSTATS / M DISKSTATS / M CPUSTATS
+  collector/           # Runs embedded script (local or ssh via bash -s), parses M LOADAVG / M MEMSTATS / M NETSTATS / M DISKSTATS / M CPUSTATS sections
   config/              # Config struct, ~/.loadbarsrc load/save, cluster from /etc/clusters
   constants/           # Intervals, colors (RGB), link-speed constants
   display/             # SDL window, event loop, drawing (CPU/mem/net bars, hotkeys)
@@ -47,6 +47,12 @@ scripts/
 | `./loadbars --hosts localhost` | Run locally (no SSH)  |
 
 Default when no hosts are given: `localhost`. No SSH required for local use.
+
+## Performance rules
+
+- The remote script runs permanently on every monitored host: bash builtins only (no `cat`, `sleep`, `tail`), and send only what is displayed. Each section ends with `M END`. Keep the copies in `scripts/` and `internal/collector/scriptdata/` identical (a test checks this).
+- The collector hands complete sections to the store; stored maps are immutable, so `Snapshot` copies nothing.
+- The display reuses its bar layout between frames (`currentBars`) and draws through `painter`, which skips no-op SDL calls. Check changes with `go test -bench . ./internal/display`.
 
 ## Display and hotkeys
 

@@ -163,10 +163,15 @@ func validate(cfg *config.Config) error {
 }
 
 // normalizeHost converts "user@host" to "host:user", or returns "host" if no user.
+// The host is what follows the last @, as for ssh. An IPv6 host with a user is put
+// in brackets, as it contains colons itself.
 func normalizeHost(h string) string {
 	h = strings.TrimSpace(h)
-	if idx := strings.Index(h, "@"); idx >= 0 {
+	if idx := strings.LastIndex(h, "@"); idx >= 0 {
 		user, host := strings.TrimSpace(h[:idx]), strings.TrimSpace(h[idx+1:])
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
 		return host + ":" + user
 	}
 	return h

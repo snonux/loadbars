@@ -288,7 +288,7 @@ func TestNetBar_RxTx(t *testing.T) {
 	state.prevCPU["host1;cpu"] = collector.CPULine{}
 	// Pre-populate prevNet so delta calculation works:
 	// RX: delta=12500000 bytes in 1s = 10% of gbit, TX: 6250000 = 5% of gbit
-	state.prevNet["host1"] = stats.NetStamp{B: 0, Tb: 0, Stamp: 1.0}
+	state.prevNet["host1"] = map[string]stats.NetStamp{"eth0": {Stamp: 1.0}, "wlan0": {Stamp: 1.0}}
 	// Pre-populate smoothed net so first frame is near target
 	state.smoothedNet["host1"] = &struct{ rxPct, txPct float64 }{
 		rxPct: 10, txPct: 5,
@@ -341,7 +341,7 @@ func TestNetBar_AbovePercent50(t *testing.T) {
 
 	state := newRunState(cfg, w, h)
 	state.prevCPU["host1;cpu"] = collector.CPULine{}
-	state.prevNet["host1"] = stats.NetStamp{B: 0, Tb: 0, Stamp: 1.0}
+	state.prevNet["host1"] = map[string]stats.NetStamp{"eth0": {Stamp: 1.0}, "wlan0": {Stamp: 1.0}}
 	state.smoothedNet["host1"] = &struct{ rxPct, txPct float64 }{rxPct: 80, txPct: 70}
 
 	drawFrame(renderer, src, cfg, state)
@@ -390,7 +390,7 @@ func TestNetBar_AggregatesAllInterfaces(t *testing.T) {
 	state := newRunState(cfg, w, h)
 	state.prevCPU["host1;cpu"] = collector.CPULine{}
 	// Previous aggregated stamp: all zeros at t=1
-	state.prevNet["host1"] = stats.NetStamp{B: 0, Tb: 0, Stamp: 1.0}
+	state.prevNet["host1"] = map[string]stats.NetStamp{"eth0": {Stamp: 1.0}, "wlan0": {Stamp: 1.0}}
 	// Pre-populate smoothed to 20% RX, 10% TX (the expected combined values)
 	state.smoothedNet["host1"] = &struct{ rxPct, txPct float64 }{
 		rxPct: 20, txPct: 10,
@@ -690,7 +690,7 @@ func newHotkeyTestEnv(t *testing.T, cpuMode int, showMem, showNet bool) (
 	state.prevCPU["host1;cpu"] = prev
 	state.prevCPU["host1;cpu0"] = prev0
 	state.prevCPU["host1;cpu1"] = prev1
-	state.prevNet["host1"] = stats.NetStamp{B: 0, Tb: 0, Stamp: 1.0}
+	state.prevNet["host1"] = map[string]stats.NetStamp{"eth0": {Stamp: 1.0}, "wlan0": {Stamp: 1.0}}
 	state.smoothedNet["host1"] = &struct{ rxPct, txPct float64 }{
 		rxPct: 10, txPct: 5,
 	}
@@ -1682,6 +1682,14 @@ func TestIsWholeDisk(t *testing.T) {
 		{"dm-1", false},
 		{"sr0", true},     // CD-ROM, not a partition
 		{"mmcblk0", true}, // SD card, whole disk
+		{"mmcblk0p1", false},
+		{"nbd0", true},
+		{"nbd0p1", false},
+		{"zram0", false},
+		{"md0", false}, // software RAID: its member disks are counted
+		{"md127", false},
+		{"xvdaa", true},
+		{"xvdaa1", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1720,20 +1728,38 @@ func TestSortedDiskNames(t *testing.T) {
 	}
 }
 
-func TestSumAllDisks(t *testing.T) {
-	disk := map[string]stats.DiskStamp{
-		"sda":     {SectorsRead: 100, SectorsWrite: 200, IoTicks: 10, Stamp: 2.0},
-		"sda1":    {SectorsRead: 50, SectorsWrite: 100, IoTicks: 5, Stamp: 2.0}, // partition, skipped
-		"nvme0n1": {SectorsRead: 300, SectorsWrite: 400, IoTicks: 20, Stamp: 3.0},
-		"loop0":   {SectorsRead: 10, SectorsWrite: 0, IoTicks: 1, Stamp: 1.0}, // loop, skipped
+func TestDiskRateBetween(t *testing.T) {
+	prev := map[string]stats.DiskStamp{
+		"sda":     {SectorsRead: 100, SectorsWrite: 200, IoTicks: 1000, Stamp: 1},
+		"sda1":    {SectorsRead: 50, SectorsWrite: 100, IoTicks: 1000, Stamp: 1},
+		"nvme0n1": {SectorsRead: 300, SectorsWrite: 400, IoTicks: 1000, Stamp: 1},
+		"sr0":     {Stamp: 1},                   // never used
+		"sdz":     {SectorsRead: 1e9, Stamp: 1}, // unplugged later
 	}
-	sum := sumAllDisks(disk)
-	if sum.SectorsRead != 400 || sum.SectorsWrite != 600 || sum.IoTicks != 30 {
-		t.Errorf("sumAllDisks: got sr=%d sw=%d io=%d, want sr=400 sw=600 io=30",
-			sum.SectorsRead, sum.SectorsWrite, sum.IoTicks)
+	cur := map[string]stats.DiskStamp{
+		"sda":     {SectorsRead: 300, SectorsWrite: 600, IoTicks: 2000, Stamp: 3}, // 50% busy
+		"sda1":    {SectorsRead: 250, SectorsWrite: 500, IoTicks: 2000, Stamp: 3}, // partition, skipped
+		"nvme0n1": {SectorsRead: 500, SectorsWrite: 400, IoTicks: 3000, Stamp: 3}, // 100% busy
+		"sr0":     {Stamp: 3},
+		"sdb":     {SectorsRead: 1e9, Stamp: 3}, // just plugged in
 	}
-	if sum.Stamp != 3.0 {
-		t.Errorf("sumAllDisks: got stamp=%.1f, want 3.0", sum.Stamp)
+	tests := []struct {
+		name       string
+		prev       map[string]stats.DiskStamp
+		want       diskRate
+		wantStatus sampleStatus
+	}{
+		{"all", prev, diskRate{read: 200 * 512, write: 200 * 512, util: 0.75}, sampleNew},
+		{"sda", prev, diskRate{read: 100 * 512, write: 200 * 512, util: 0.5}, sampleNew},
+		{"sdb", prev, diskRate{}, sampleFirst},
+		{"all", nil, diskRate{}, sampleFirst},
+		{"all", cur, diskRate{}, sampleUnchanged},
+	}
+	for _, tt := range tests {
+		got, status := diskRateBetween(cur, tt.prev, tt.name)
+		if got != tt.want || status != tt.wantStatus {
+			t.Errorf("%s: got %+v status %d, want %+v status %d", tt.name, got, status, tt.want, tt.wantStatus)
+		}
 	}
 }
 
@@ -1747,18 +1773,17 @@ func TestUpdateDiskPeak(t *testing.T) {
 			diskPeak: 1048576,
 		},
 		smoothState: smoothState{
-			prevDisk: make(map[string]stats.DiskStamp),
+			diskRates: map[string]diskRate{"h;disk;all": {read: 3e6, write: 4e6}},
 		},
 	}
-	snap := map[string]*stats.HostStats{}
-	updateDiskPeak(snap, state, 5000000) // fixed 5 MB/s
+	updateDiskPeak(nil, state, 5000000) // fixed 5 MB/s
 	if state.diskPeak != 5000000 {
 		t.Errorf("fixed: got diskPeak=%f, want 5000000", state.diskPeak)
 	}
 
 	// Auto-scale: decay toward floor
 	state.diskPeak = 2000000
-	updateDiskPeak(snap, state, 0)
+	updateDiskPeak(nil, state, 0)
 	if state.diskPeak >= 2000000 {
 		t.Errorf("auto-scale: diskPeak should have decayed below 2000000, got %f", state.diskPeak)
 	}
@@ -1768,9 +1793,15 @@ func TestUpdateDiskPeak(t *testing.T) {
 
 	// Auto-scale at floor: stays at floor
 	state.diskPeak = 1048576
-	updateDiskPeak(snap, state, 0)
+	updateDiskPeak(nil, state, 0)
 	if state.diskPeak != 1048576 {
 		t.Errorf("auto-scale floor: got diskPeak=%f, want 1048576", state.diskPeak)
+	}
+
+	// Auto-scale up to the read+write rate of a displayed disk bar
+	updateDiskPeak([]barDescriptor{{kind: barDisk, key: "h;disk;all"}}, state, 0)
+	if state.diskPeak != 7e6 {
+		t.Errorf("auto-scale up: got diskPeak=%f, want 7000000", state.diskPeak)
 	}
 }
 

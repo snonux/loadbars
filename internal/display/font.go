@@ -206,37 +206,38 @@ var font5x7 = [95][7]byte{
 	{0x00, 0x00, 0x40, 0xA8, 0x10, 0x00, 0x00},
 }
 
-// drawChar renders a single ASCII character at (x, y) using filled rectangles.
-// Each pixel of the 5x7 glyph is drawn as a scale×scale block.
-func drawChar(renderer *sdl.Renderer, ch byte, x, y, scale int32) {
+// appendChar appends the rectangles that make up a single ASCII character at (x, y),
+// with each pixel of the 5x7 glyph as a scale×scale block. Neighbouring pixels of a
+// row are joined into one rectangle.
+func appendChar(rects []sdl.Rect, ch byte, x, y, scale int32) []sdl.Rect {
 	if ch < 0x20 || ch > 0x7E {
 		ch = '?' // replace unprintable characters
 	}
-	glyph := font5x7[ch-0x20]
-	for row := 0; row < glyphH; row++ {
-		bits := glyph[row]
+	for row, bits := range font5x7[ch-0x20] {
 		for col := 0; col < glyphW; col++ {
-			if bits&(0x80>>uint(col)) != 0 {
-				renderer.FillRect(&sdl.Rect{
-					X: x + int32(col)*scale,
+			start := col
+			for col < glyphW && bits&(0x80>>uint(col)) != 0 {
+				col++
+			}
+			if col > start {
+				rects = append(rects, sdl.Rect{
+					X: x + int32(start)*scale,
 					Y: y + int32(row)*scale,
-					W: scale,
+					W: int32(col-start) * scale,
 					H: scale,
 				})
 			}
 		}
 	}
+	return rects
 }
 
-// drawString renders a string at (x, y) with the given pixel scale.
-// Returns the total width in pixels consumed by the string.
-func drawString(renderer *sdl.Renderer, s string, x, y, scale int32) int32 {
-	cx := x
+// appendString appends the rectangles of a string at (x, y) with the given pixel scale.
+func appendString(rects []sdl.Rect, s string, x, y, scale int32) []sdl.Rect {
 	for i := 0; i < len(s); i++ {
-		drawChar(renderer, s[i], cx, y, scale)
-		cx += (glyphW + charGap) * scale
+		rects = appendChar(rects, s[i], x+int32(i)*(glyphW+charGap)*scale, y, scale)
 	}
-	return cx - x
+	return rects
 }
 
 // stringWidth returns the pixel width of a string at the given scale.

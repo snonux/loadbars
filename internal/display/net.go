@@ -45,11 +45,12 @@ func perSecond(delta int64, dt float64) float64 {
 // updateNetRate computes the rate over all interfaces except lo when the collector has
 // delivered a new sample. Samples arrive only every few seconds; in between, the last
 // rate stays valid. Deltas are taken per interface, so that one which appears or
-// disappears (containers, VPNs) does not distort the sum.
+// disappears (containers, VPNs) does not distort the sum. If all of them have been
+// replaced, the sum is zero: keeping the last rate would show the traffic of removed
+// interfaces as that of the new ones, and dropping it would freeze the bar.
 func updateNetRate(cur map[string]stats.NetStamp, key string, state *runState) {
-	prev := state.prevNet[key]
+	prev, hasPrev := state.prevNet[key]
 	var rate netRate
-	var updated bool
 	for iface, c := range cur {
 		if iface == "lo" {
 			continue
@@ -62,10 +63,9 @@ func updateNetRate(cur map[string]stats.NetStamp, key string, state *runState) {
 			dt := c.Stamp - p.Stamp
 			rate.rx += perSecond(c.B-p.B, dt)
 			rate.tx += perSecond(c.Tb-p.Tb, dt)
-			updated = true
 		}
 	}
-	if updated {
+	if hasPrev { // the first sample has nothing to compare with
 		state.netRates[key] = rate
 	}
 	state.prevNet[key] = cur

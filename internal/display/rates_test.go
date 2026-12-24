@@ -71,6 +71,42 @@ func TestUpdateNetRate_InterfacesComeAndGo(t *testing.T) {
 	if got := state.netRates["h"].rx; got != 2000 {
 		t.Errorf("rx = %v, want 2000 (eth0 only)", got)
 	}
+
+	// Once only lo is left of the previous sample, the rate of the removed interfaces must
+	// not live on. Each sample is drawn more than once, which must not change its rate.
+	state = newTestState(10, 10)
+	for i, tt := range []struct {
+		iface    string
+		b        int64
+		wantRate float64
+	}{
+		{"eth0", 0, 0}, {"eth0", 100e6, 100e6}, {"tun0", 0, 0}, {"tun1", 0, 0}, {"tun2", 0, 0}, {"tun2", 500, 500},
+	} {
+		n := int64(i + 1)
+		sample := map[string]stats.NetStamp{
+			tt.iface: {B: tt.b, Tb: 2 * tt.b, Stamp: float64(n)},
+			"lo":     {B: n * 1e12, Tb: n * 1e12, Stamp: float64(n)},
+		}
+		for frame := range 2 {
+			updateNetRate(sample, "h", state)
+			if got, want := state.netRates["h"], (netRate{rx: tt.wantRate, tx: 2 * tt.wantRate}); got != want {
+				t.Errorf("%s at %d, frame %d: rate = %+v, want %+v", tt.iface, n, frame, got, want)
+			}
+		}
+	}
+}
+
+// The bar only moves while a rate is known, so forgetting the rate of the removed
+// interface is not enough: the bar would stay where it was.
+func TestNetBar_ReplacedInterfaceLeavesNoTraffic(t *testing.T) {
+	sample := func(iface string, b int64, stamp float64) *stats.HostStats {
+		return &stats.HostStats{Net: map[string]stats.NetStamp{iface: {B: b, Tb: b, Stamp: stamp}}}
+	}
+	state := newTestState(200, 100)
+	state.showNet = true
+	surface := drawTestFrames(t, state, 60, sample("eth0", 0, 1), sample("eth0", 100e6, 2), sample("tun0", 0, 3))
+	assertPixelColor(t, surface, 50, 10, constants.Black, 0, "RX after eth0 was replaced")
+	assertPixelColor(t, surface, 150, 90, constants.Black, 0, "TX after eth0 was replaced")
 }
 
 func TestDiskBar_UtilizationLine(t *testing.T) {
